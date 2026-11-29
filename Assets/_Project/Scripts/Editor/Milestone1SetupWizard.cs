@@ -36,5 +36,49 @@ namespace BushPilot.Editor
             EditorUtility.SetDirty(mat);
         }
     }
+
+    /// <summary>
+    /// Automatically configures all HUD gauge textures in Resources/HUDGauges as uncompressed, mipmap-free HD sprites
+    /// so analog aviation dials look razor-sharp on screen.
+    /// </summary>
+    public class HudGaugeTexturePostprocessor : AssetPostprocessor
+    {
+        private void OnPreprocessTexture()
+        {
+            if (!assetPath.Contains("Resources/HUDGauges/")) return;
+
+            TextureImporter importer = (TextureImporter)assetImporter;
+            importer.textureType = TextureImporterType.Sprite;
+            importer.spriteImportMode = SpriteImportMode.Single;
+            importer.mipmapEnabled = false;
+            importer.alphaIsTransparency = true;
+            importer.filterMode = FilterMode.Bilinear;
+            importer.textureCompression = TextureImporterCompression.Uncompressed;
+            importer.npotScale = TextureImporterNPOTScale.None;
+            importer.maxTextureSize = 2048;
+        }
+
+        [InitializeOnLoadMethod]
+        private static void EnsureHudGaugesCrispOnLoad()
+        {
+            EditorApplication.delayCall += () =>
+            {
+                string[] guids = AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets/_Project/Resources/HUDGauges" });
+                foreach (string guid in guids)
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(guid);
+                    TextureImporter imp = AssetImporter.GetAtPath(path) as TextureImporter;
+                    if (imp != null && (imp.mipmapEnabled || imp.textureCompression != TextureImporterCompression.Uncompressed))
+                    {
+                        imp.textureType = TextureImporterType.Sprite;
+                        imp.mipmapEnabled = false;
+                        imp.textureCompression = TextureImporterCompression.Uncompressed;
+                        imp.filterMode = FilterMode.Bilinear;
+                        imp.SaveAndReimport();
+                    }
+                }
+            };
+        }
+    }
 }
 #endif
