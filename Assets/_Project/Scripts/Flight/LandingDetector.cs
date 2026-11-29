@@ -26,6 +26,7 @@ namespace BushPilot.Flight
 
     /// <summary>
     /// Evaluates touchdown vertical speed, bank/pitch angle, and subsequent full stop on a LandingZone.
+    /// Also detects off-runway terrain crashes and provides human-readable crash diagnostics.
     /// </summary>
     [RequireComponent(typeof(AircraftController))]
     public class LandingDetector : MonoBehaviour
@@ -36,6 +37,7 @@ namespace BushPilot.Flight
         public LandingGrade FinalConfirmedGrade { get; private set; } = LandingGrade.None;
         public float LastTouchdownVerticalSpeed { get; private set; }
         public float LastTouchdownAngle { get; private set; }
+        public string LastCrashReason { get; private set; } = string.Empty;
         public bool IsOnLandingZone { get; private set; }
         public LandingZone CurrentLandingZone { get; private set; }
 
@@ -48,6 +50,45 @@ namespace BushPilot.Flight
         private void Awake()
         {
             _aircraft = GetComponent<AircraftController>();
+        }
+
+        private void Start()
+        {
+            AutoRegisterPartnerRunwayMeshes();
+        }
+
+        /// <summary>
+        /// Ensures any 3D imported runway models (e.g. 'runway1') placed in the scene have a collider and LandingZone attached.
+        /// </summary>
+        private void AutoRegisterPartnerRunwayMeshes()
+        {
+            foreach (GameObject go in FindObjectsByType<GameObject>(FindObjectsSortMode.None))
+            {
+                if (go.name.IndexOf("runway", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    continue;
+                }
+
+                // Skip objects that already have LandingZone on themselves or parent
+                if (go.GetComponentInParent<LandingZone>() != null)
+                {
+                    continue;
+                }
+
+                // Ensure it has a collider so the plane can land on it
+                if (go.GetComponentInChildren<Collider>() == null)
+                {
+                    MeshFilter mf = go.GetComponentInChildren<MeshFilter>();
+                    if (mf != null)
+                    {
+                        mf.gameObject.AddComponent<MeshCollider>();
+                    }
+                }
+
+                LandingZone zone = go.AddComponent<LandingZone>();
+                zone.runwayName = go.name;
+                zone.isDestinationRunway = go.transform.position.z > 400f;
+            }
         }
 
         private void Update()
@@ -93,7 +134,7 @@ namespace BushPilot.Flight
                 return;
             }
 
-            LandingZone zone = collision.collider.GetComponentInParent<LandingZone>();
+            LandingZone zone = ResolveLandingZone(collision.collider);
             float impactVerticalSpeed = Mathf.Abs(collision.relativeVelocity.y);
             float maxTilt = Mathf.Max(Mathf.Abs(_aircraft.CurrentRollAngle), Mathf.Abs(_aircraft.CurrentPitchAngle));
 
@@ -101,12 +142,36 @@ namespace BushPilot.Flight
             float hardSpeedLimit = stats != null ? stats.hardMaxVerticalSpeed : 7.5f;
             float safeAngleLimit = stats != null ? stats.maxSafeLandingAngle : 22f;
 
-            // If hitting non-runway terrain at high speed or steep angle after takeoff -> Crash
+            // If hitting non-runway obstacle/terrain at high speed or steep angle after takeoff -> Crash
             if (zone == null)
             {
-                if (_hasLeftGroundSinceSpawn && (impactVerticalSpeed > hardSpeedLimit || maxTilt > safeAngleLimit || collision.relativeVelocity.magnitude > 16f))
+                if (_hasLeftGroundSinceSpawn)
                 {
-                    RegisterCrash(impactVerticalSpeed, maxTilt);
+                    string hitName = collision.collider.gameObject.name;
+                    if (hitName.IndexOf("Tower", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        hitName.IndexOf("Hangar", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        RegisterCrash(impactVerticalSpeed, maxTilt, $"Collided with building ({hitName})");
+                        return;
+                    }
+
+                    if (impactVerticalSpeed > hardSpeedLimit)
+                    {
+                        RegisterCrash(impactVerticalSpeed, maxTilt, $"Hard off-runway impact ({impactVerticalSpeed:F1} m/s)");
+                        return;
+                    }
+
+                    if (maxTilt > safeAngleLimit)
+                    {
+                        RegisterCrash(impactVerticalSpeed, maxTilt, $"Wing/Nose strike on terrain ({maxTilt:F0}° tilt)");
+                        return;
+                    }
+
+                    if (collision.relativeVelocity.magnitude > 16f)
+                    {
+                        RegisterCrash(impactVerticalSpeed, maxTilt, "Off-runway high-speed terrain collision");
+                        return;
+                    }
                 }
                 return;
             }
@@ -122,9 +187,15 @@ namespace BushPilot.Flight
             LastTouchdownVerticalSpeed = impactVerticalSpeed;
             LastTouchdownAngle = maxTilt;
 
-            if (impactVerticalSpeed > hardSpeedLimit || maxTilt > safeAngleLimit)
+            if (impactVerticalSpeed > hardSpeedLimit)
             {
-                RegisterCrash(impactVerticalSpeed, maxTilt);
+                RegisterCrash(impactVerticalSpeed, maxTilt, $"Excessive descent rate ({impactVerticalSpeed:F1} m/s > {hardSpeedLimit:F1} m/s)");
+                return;
+            }
+
+            if (maxTilt > safeAngleLimit)
+            {
+                RegisterCrash(impactVerticalSpeed, maxTilt, $"Unsafe bank/pitch angle ({maxTilt:F0}° > {safeAngleLimit:F0}°)");
                 return;
             }
 
@@ -150,7 +221,7 @@ namespace BushPilot.Flight
 
         private void OnCollisionStay(Collision collision)
         {
-            LandingZone zone = collision.collider.GetComponentInParent<LandingZone>();
+            LandingZone zone = ResolveLandingZone(collision.collider);
             if (zone != null)
             {
                 IsOnLandingZone = true;
@@ -160,7 +231,7 @@ namespace BushPilot.Flight
 
         private void OnCollisionExit(Collision collision)
         {
-            LandingZone zone = collision.collider.GetComponentInParent<LandingZone>();
+            LandingZone zone = ResolveLandingZone(collision.collider);
             if (zone != null && zone == CurrentLandingZone)
             {
                 IsOnLandingZone = false;
@@ -168,10 +239,30 @@ namespace BushPilot.Flight
             }
         }
 
-        private void RegisterCrash(float verticalSpeed, float tiltAngle)
+        private LandingZone ResolveLandingZone(Collider col)
+        {
+            if (col == null) return null;
+
+            LandingZone zone = col.GetComponentInParent<LandingZone>();
+            if (zone != null) return zone;
+
+            // If touching a 3D runway mesh positioned near an existing destination LandingZone, link it
+            if (col.gameObject.name.IndexOf("runway", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                foreach (LandingZone lz in FindObjectsByType<LandingZone>(FindObjectsSortMode.None))
+                {
+                    if (lz.isDestinationRunway) return lz;
+                }
+            }
+
+            return null;
+        }
+
+        private void RegisterCrash(float verticalSpeed, float tiltAngle, string reason)
         {
             LastTouchdownVerticalSpeed = verticalSpeed;
             LastTouchdownAngle = tiltAngle;
+            LastCrashReason = reason;
             LastTouchdownGrade = LandingGrade.Crash;
             FinalConfirmedGrade = LandingGrade.Crash;
 
@@ -185,6 +276,7 @@ namespace BushPilot.Flight
             FinalConfirmedGrade = LandingGrade.None;
             LastTouchdownVerticalSpeed = 0f;
             LastTouchdownAngle = 0f;
+            LastCrashReason = string.Empty;
             _hasLeftGroundSinceSpawn = false;
             _airborneTimer = 0f;
         }

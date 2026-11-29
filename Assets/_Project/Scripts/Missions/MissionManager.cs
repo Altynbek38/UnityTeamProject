@@ -102,6 +102,24 @@ namespace BushPilot.Missions
         public int EarnedReward { get; private set; }
         public string StatusMessage { get; private set; } = "Increase Throttle (R / Slider) & Take Off!";
 
+        public Transform ActiveTargetTransform
+        {
+            get
+            {
+                if (_checkpoints != null && CurrentCheckpointIndex < _checkpoints.Count && _checkpoints[CurrentCheckpointIndex] != null)
+                {
+                    return _checkpoints[CurrentCheckpointIndex].transform;
+                }
+                if (_destinationRunway != null)
+                {
+                    return _destinationRunway.transform;
+                }
+                return null;
+            }
+        }
+
+        public LandingZone DestinationRunway => _destinationRunway;
+
         private void Start()
         {
             if (_aircraft == null)
@@ -207,7 +225,10 @@ namespace BushPilot.Missions
             {
                 CurrentState = MissionState.Failed;
                 EarnedReward = 0;
-                StatusMessage = $"CRASHED! (V-Speed: {verticalSpeed:F1} m/s, Tilt: {angle:F0}°). Press [T] or [Backspace] to Retry.";
+                string reason = _landingDetector != null && !string.IsNullOrEmpty(_landingDetector.LastCrashReason)
+                    ? _landingDetector.LastCrashReason
+                    : $"V-Speed: {verticalSpeed:F1} m/s, Tilt: {angle:F0}°";
+                StatusMessage = $"CRASHED: {reason}. Press [T] or [Backspace] to Retry.";
                 return;
             }
 
@@ -234,7 +255,7 @@ namespace BushPilot.Missions
                 return;
             }
 
-            if (_destinationRunway != null && zone != _destinationRunway)
+            if (_destinationRunway != null && zone != _destinationRunway && !zone.isDestinationRunway)
             {
                 StatusMessage = $"Landed on {zone.runwayName}. Fly to destination: {_destinationRunway.runwayName}!";
                 return;

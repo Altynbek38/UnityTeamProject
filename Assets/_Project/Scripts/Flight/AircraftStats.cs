@@ -18,9 +18,24 @@ namespace BushPilot.Flight
         [Tooltip("How quickly throttle changes when using keyboard R/F keys.")]
         public float throttleChangeRate = 0.45f;
 
-        [Header("Aerodynamics & Lift")]
+        [Header("Aerodynamics, Flaps & Stall")]
         [Tooltip("Lift force multiplier based on forward speed.")]
         public float liftPower = 0.65f;
+
+        [Tooltip("Extra lift multiplier added per flap stage (15° and 30°). Allows slower, steeper approaches.")]
+        public float flapLiftBonusPerStage = 0.18f;
+
+        [Tooltip("Aerodynamic drag added per flap stage (slows top speed for short-field bush landings).")]
+        public float flapDragPerStage = 0.22f;
+
+        [Tooltip("Airspeed (m/s) below which the aircraft enters an aerodynamic stall when airborne.")]
+        public float stallSpeed = 11.5f;
+
+        [Tooltip("Critical pitch-up angle (degrees) that triggers an aerodynamic stall at low speed.")]
+        public float criticalStallPitchAngle = 24f;
+
+        [Tooltip("Natural nose-drop torque applied during a stall to help the aircraft recover airspeed.")]
+        public float stallNoseDropTorque = 18f;
 
         [Tooltip("Sideways velocity damping to prevent drifting in turns.")]
         public float sideDrag = 2.8f;
