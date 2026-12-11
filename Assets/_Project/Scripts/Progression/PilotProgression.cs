@@ -20,10 +20,19 @@ namespace BushPilot.Progression
         private const string TurboKey = "BP_Upgrade_TurboProp";
         private const string StrapsKey = "BP_Upgrade_CargoStraps";
         private const string TankKey = "BP_Upgrade_AuxFuelTank";
+        private const string DeliveriesKey = "BP_CompletedDeliveries";
+        private const string StreakKey = "BP_CurrentStreak";
 
         public static event Action OnProgressionChanged;
 
         public static int BankBalance => PlayerPrefs.GetInt(BankKey, 0);
+        public static int CompletedDeliveries => PlayerPrefs.GetInt(DeliveriesKey, 0);
+        public static int CurrentStreak => PlayerPrefs.GetInt(StreakKey, 0);
+        public static float StreakMultiplier => CurrentStreak >= 4 ? 1.50f
+            : CurrentStreak == 3 ? 1.30f : CurrentStreak == 2 ? 1.15f : 1f;
+        public static string PilotRankTitle => CompletedDeliveries >= 9 ? "SKYWAY ACE"
+            : CompletedDeliveries >= 5 ? "ALPINE VETERAN"
+            : CompletedDeliveries >= 2 ? "BUSH PILOT" : "ROOKIE PILOT";
         public static bool HasTurboProp => PlayerPrefs.GetInt(TurboKey, 0) == 1;
         public static bool HasCargoStraps => PlayerPrefs.GetInt(StrapsKey, 0) == 1;
         public static bool HasAuxFuelTank => PlayerPrefs.GetInt(TankKey, 0) == 1;
@@ -55,6 +64,36 @@ namespace BushPilot.Progression
             HangarUpgradeType.AuxFuelTank => HasAuxFuelTank,
             _ => false
         };
+
+        public static int DeliveriesToUnlock(string contractId)
+        {
+            switch (contractId)
+            {
+                case "volatile_nitro": return 1;
+                case "storm_ifr": return 2;
+                case "lake_recon": return 3;
+                default: return 0;
+            }
+        }
+
+        public static bool CanLaunchContract(string contractId) =>
+            CompletedDeliveries >= DeliveriesToUnlock(contractId);
+
+        public static void RecordDeliverySuccess()
+        {
+            PlayerPrefs.SetInt(DeliveriesKey, CompletedDeliveries + 1);
+            PlayerPrefs.SetInt(StreakKey, CurrentStreak + 1);
+            PlayerPrefs.Save();
+            OnProgressionChanged?.Invoke();
+        }
+
+        public static void ResetStreak()
+        {
+            if (CurrentStreak == 0) return;
+            PlayerPrefs.SetInt(StreakKey, 0);
+            PlayerPrefs.Save();
+            OnProgressionChanged?.Invoke();
+        }
 
         public static void AddEarnings(int amount)
         {

@@ -18,6 +18,7 @@ namespace BushPilot.Cargo
         private CargoBay _cargoBay;
         private CargoDropZone _dropZone;
         private CargoCrate _activeCrate;
+        private bool _isRuntimeGeneratedZone;
 
         public CargoDropZone ActiveDropZone => _dropZone;
         public string LastFeedbackMessage { get; private set; } = string.Empty;
@@ -60,7 +61,8 @@ namespace BushPilot.Cargo
 
         private void Start()
         {
-            MissionManager mission = FindFirstObjectByType<MissionManager>();
+            MissionManager mission = FindAnyObjectByType<MissionManager>();
+            _isRuntimeGeneratedZone = FindAnyObjectByType<CargoDropZone>() == null;
             _dropZone = CargoDropZone.EnsureDropZoneInScene(ComputeDefaultDropPosition(mission));
         }
 
@@ -68,11 +70,8 @@ namespace BushPilot.Cargo
         {
             if (FeedbackTimer > 0f) FeedbackTimer -= Time.deltaTime;
 
-            if (_aircraft != null && _aircraft.Input != null && _aircraft.Input.ResetPressed && _activeCrate != null)
-            {
-                Destroy(_activeCrate.gameObject);
-                _activeCrate = null;
-            }
+            if (_aircraft != null && _aircraft.Input != null && _aircraft.Input.ResetPressed)
+                ClearActiveCrate();
 
             // Hardware scancode fallback so [G] works reliably regardless of OS keyboard layout (EN/RU)
             if (Keyboard.current != null && Keyboard.current.gKey.wasPressedThisFrame)
@@ -115,6 +114,8 @@ namespace BushPilot.Cargo
             _activeCrate.Launch(_aircraft.Rb.linearVelocity, planeColliders, _dropZone, _cargoBay);
 
             _cargoBay.ReleaseAirdropCargo();
+            FlightCameraController cameraRig = FindAnyObjectByType<FlightCameraController>();
+            cameraRig?.TriggerShake(0.18f, 0.20f);
             ShowFeedback("CARGO DROPPED! PARACHUTE DEPLOYED — TRACKING IMPACT...", 4.0f);
             OnCrateDropped?.Invoke(_activeCrate);
         }
@@ -128,6 +129,27 @@ namespace BushPilot.Cargo
         {
             LastFeedbackMessage = msg;
             FeedbackTimer = duration;
+        }
+
+        // Prevent an old parachute crate from scoring against the next contract.
+        public void ClearActiveCrate()
+        {
+            if (_activeCrate != null) Destroy(_activeCrate.gameObject);
+            _activeCrate = null;
+            FeedbackTimer = 0f;
+            LastFeedbackMessage = string.Empty;
+        }
+
+        // Relocate ONLY procedural camps; never move a scene-authored camp from the level designer.
+        public void RefreshDropZoneForMission(MissionManager mission)
+        {
+            if (!_isRuntimeGeneratedZone || _dropZone == null) return;
+            Vector3 pos = ComputeDefaultDropPosition(mission);
+            if (Physics.Raycast(pos + Vector3.up * 250f, Vector3.down, out RaycastHit hit, 500f))
+                pos.y = hit.point.y + 0.15f;
+            else
+                pos.y = 0.15f;
+            _dropZone.transform.position = pos;
         }
 
         private Vector3 ComputeDefaultDropPosition(MissionManager mission)

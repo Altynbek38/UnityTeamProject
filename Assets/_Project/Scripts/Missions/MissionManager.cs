@@ -38,6 +38,8 @@ namespace BushPilot.Missions
         private CargoDropSystem _dropSystem;
         private WeatherSystem _weather;
         private PapiLightsController _papi;
+        private LandingGrade _pendingDropLandingGrade = LandingGrade.None;
+        private LandingZone _pendingDropLandingZone;
 
         public string MissionTitle => _missionTitle;
         public MissionState CurrentState { get; private set; } = MissionState.Ready;
@@ -73,8 +75,8 @@ namespace BushPilot.Missions
         private void Start()
         {
             _network = GetComponent<AirstripNetwork>() ?? gameObject.AddComponent<AirstripNetwork>();
-            _weather = FindFirstObjectByType<WeatherSystem>() ?? gameObject.AddComponent<WeatherSystem>();
-            if (_aircraft == null) _aircraft = FindFirstObjectByType<AircraftController>();
+            _weather = FindAnyObjectByType<WeatherSystem>() ?? gameObject.AddComponent<WeatherSystem>();
+            if (_aircraft == null) _aircraft = FindAnyObjectByType<AircraftController>();
 
             if (_aircraft != null)
             {
@@ -92,8 +94,9 @@ namespace BushPilot.Missions
             if (_dropSystem != null) _dropSystem.OnCrateDropped += HandleCrateDropped;
             if (_cargoBay != null)
             {
-                _cargoBay.OnContractSelected += _ => UpdateStatusPrompt();
+                _cargoBay.OnContractSelected += HandleContractSelected;
                 _cargoBay.OnVolatileDetonated += HandleVolatileExplosion;
+                _cargoBay.OnAirdropScored += HandleCrateLanded;
             }
 
             ResetMission();
@@ -107,14 +110,34 @@ namespace BushPilot.Missions
                 _landingDetector.OnLandingConfirmed -= HandleLandingConfirmed;
             }
             if (_dropSystem != null) _dropSystem.OnCrateDropped -= HandleCrateDropped;
-            if (_cargoBay != null) _cargoBay.OnVolatileDetonated -= HandleVolatileExplosion;
+            if (_cargoBay != null)
+            {
+                _cargoBay.OnContractSelected -= HandleContractSelected;
+                _cargoBay.OnVolatileDetonated -= HandleVolatileExplosion;
+                _cargoBay.OnAirdropScored -= HandleCrateLanded;
+            }
         }
 
         private void Update()
         {
             if (_aircraft != null && !_aircraft.IsControlsLocked && _aircraft.Input != null && _aircraft.Input.ResetPressed)
             {
+                // Abandoning a flight intentionally must not protect a winning streak.
+                if (CurrentState == MissionState.Flying || CurrentState == MissionState.AirdropApproach ||
+                    CurrentState == MissionState.ApproachLanding)
+                    PilotProgression.ResetStreak();
+                _cargoBay?.ResetCargo();
                 ResetMission();
+                return;
+            }
+
+            if (_aircraft != null && _aircraft.IsCrashed && CurrentState != MissionState.Failed &&
+                CurrentState != MissionState.Success)
+            {
+                CurrentState = MissionState.Failed;
+                PilotProgression.ResetStreak();
+                _cargoBay?.StopTimer();
+                StatusMessage = "AIRCRAFT LOST. Press [T] to retry.";
                 return;
             }
 
@@ -130,6 +153,17 @@ namespace BushPilot.Missions
         /// </summary>
         public void LaunchSelectedContract(int destinationAirstripIndex)
         {
+            CargoContract selected = _cargoBay != null ? _cargoBay.ActiveContract : null;
+            if (selected == null || !PilotProgression.CanLaunchContract(selected.contractId))
+            {
+                StatusMessage = "CONTRACT LOCKED — finish earlier deliveries first.";
+                return;
+            }
+            // Leaving a started flight without completing it breaks the streak.
+            if (CurrentState == MissionState.Flying || CurrentState == MissionState.AirdropApproach ||
+                CurrentState == MissionState.ApproachLanding)
+                PilotProgression.ResetStreak();
+
             if (_network != null)
             {
                 LandingZone newDest = _network.ConfigureFlightLeg(destinationAirstripIndex, _aircraft, _checkpoints);
@@ -139,6 +173,12 @@ namespace BushPilot.Missions
                     _papi?.RetargetRunway(_destinationRunway);
                 }
             }
+
+            // An old falling crate must never credit the next flight.
+            _dropSystem?.ClearActiveCrate();
+            // A generated drop camp follows the destination on the next leg;
+            // hand-built level-design camps remain untouched.
+            _dropSystem?.RefreshDropZoneForMission(this);
 
             CargoContract active = _cargoBay != null ? _cargoBay.ActiveContract : null;
             _weather?.SetWeather(active != null && active.IsStormy);
@@ -157,6 +197,8 @@ namespace BushPilot.Missions
             CurrentState = MissionState.Ready;
             CurrentCheckpointIndex = 0;
             EarnedReward = 0;
+            _pendingDropLandingGrade = LandingGrade.None;
+            _pendingDropLandingZone = null;
 
             for (int i = 0; i < _checkpoints.Count; i++)
             {
@@ -168,6 +210,8 @@ namespace BushPilot.Missions
             }
             UpdateStatusPrompt();
         }
+
+        private void HandleContractSelected(CargoContract contract) => UpdateStatusPrompt();
 
         private void OnCheckpointPassed(Checkpoint passed)
         {
@@ -187,6 +231,16 @@ namespace BushPilot.Missions
             UpdateStatusPrompt();
         }
 
+        private void HandleCrateLanded(float distanceMeters, string gradeLabel)
+        {
+            if (_pendingDropLandingZone == null || CurrentState == MissionState.Failed) return;
+            LandingZone pendingZone = _pendingDropLandingZone;
+            LandingGrade pendingGrade = _pendingDropLandingGrade;
+            _pendingDropLandingZone = null;
+            _pendingDropLandingGrade = LandingGrade.None;
+            HandleLandingConfirmed(pendingGrade, pendingZone);
+        }
+
         private void HandleCrateDropped(CargoCrate crate)
         {
             if (CurrentCheckpointIndex >= TotalCheckpoints) CurrentState = MissionState.ApproachLanding;
@@ -195,8 +249,9 @@ namespace BushPilot.Missions
 
         private void HandleVolatileExplosion(string reason)
         {
-            if (CurrentState == MissionState.Failed) return;
+            if (CurrentState == MissionState.Failed || CurrentState == MissionState.Success) return;
             CurrentState = MissionState.Failed;
+            PilotProgression.ResetStreak();
             _aircraft?.TriggerCrash();
             _cargoBay?.StopTimer();
             StatusMessage = $"{reason} Press [T] to Retry.";
@@ -204,9 +259,11 @@ namespace BushPilot.Missions
 
         private void HandleTouchdownEvaluated(LandingGrade grade, float vSpeed, float angle)
         {
+            if (CurrentState == MissionState.Failed || CurrentState == MissionState.Success) return;
             if (grade == LandingGrade.Crash)
             {
                 CurrentState = MissionState.Failed;
+                PilotProgression.ResetStreak();
                 _cargoBay?.StopTimer();
                 string reason = _landingDetector != null && !string.IsNullOrEmpty(_landingDetector.LastCrashReason)
                     ? _landingDetector.LastCrashReason : $"V/S {vSpeed:F1} m/s, Tilt {angle:F0}°";
@@ -225,10 +282,32 @@ namespace BushPilot.Missions
         private void HandleLandingConfirmed(LandingGrade grade, LandingZone zone)
         {
             if (CurrentState == MissionState.Failed || CurrentState == MissionState.Success) return;
-            if (CurrentCheckpointIndex < TotalCheckpoints || NeedsAirdropNow) return;
+            if (CurrentCheckpointIndex < TotalCheckpoints || NeedsAirdropNow)
+            {
+                // An early landing should not make all later landings impossible.
+                _landingDetector?.ResetLandingState();
+                return;
+            }
+            if (_cargoBay != null && _cargoBay.ActiveContract != null)
+            {
+                if (_cargoBay.ActiveContract.IsLakeRecon && !_cargoBay.IsLakeReconCompleted)
+                {
+                    StatusMessage = "SURVEY INCOMPLETE: Fly low over Timber Lake, then land again.";
+                    _landingDetector?.ResetLandingState();
+                    return;
+                }
+                if (_cargoBay.ActiveContract.RequiresAirdrop && !_cargoBay.IsAirdropLanded)
+                {
+                    StatusMessage = "DELIVERY PENDING: Wait for the parachute crate to land.";
+                    _pendingDropLandingGrade = grade;
+                    _pendingDropLandingZone = zone;
+                    return;
+                }
+            }
             if (_destinationRunway != null && zone != _destinationRunway && !zone.isDestinationRunway)
             {
                 StatusMessage = $"Landed at {zone.runwayName}. Deliver cargo to {_destinationRunway.runwayName}!";
+                _landingDetector?.ResetLandingState();
                 return;
             }
 
@@ -244,8 +323,18 @@ namespace BushPilot.Missions
             FuelSystem fuel = _aircraft != null ? _aircraft.GetComponent<FuelSystem>() : null;
             float fuelPct = fuel != null ? fuel.FuelPercent : 100f;
 
-            LastReceipt = DeliveryPayoutCalculator.Calculate(contract, grade, integrity, elapsed, dropHit, dropDist, fuelPct);
-            EarnedReward = LastReceipt.TotalPayout;
+            // DeliveryReceipt is a value type: calculate bonuses on a local variable,
+            // then assign the fully populated result to the LastReceipt property.
+            DeliveryReceipt receipt = DeliveryPayoutCalculator.Calculate(contract, grade, integrity, elapsed, dropHit, dropDist, fuelPct);
+            FlightRandomEvents events = FindAnyObjectByType<FlightRandomEvents>();
+            receipt.SpecialMissionBonus = events != null ? events.GetEarnedBonus(_cargoBay) : 0;
+            int beforeStreak = receipt.TotalPayout + receipt.SpecialMissionBonus;
+            PilotProgression.RecordDeliverySuccess();
+            receipt.StreakMultiplier = PilotProgression.StreakMultiplier;
+            receipt.StreakBonus = Mathf.RoundToInt(beforeStreak * (receipt.StreakMultiplier - 1f));
+            receipt.TotalPayout = beforeStreak + receipt.StreakBonus;
+            LastReceipt = receipt;
+            EarnedReward = receipt.TotalPayout;
             PilotProgression.AddEarnings(EarnedReward);
             StatusMessage = $"ARRIVED AT {zone.runwayName.ToUpperInvariant()}! Paid ${EarnedReward} — Pick Next Leg!";
             OnDeliveryCompleted?.Invoke(LastReceipt);

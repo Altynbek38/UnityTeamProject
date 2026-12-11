@@ -175,6 +175,11 @@ namespace BushPilot.Cargo
                     LakeReconProgress = Mathf.Clamp01(LakeReconProgress + Time.deltaTime / 3.0f);
                     if (LakeReconProgress >= 1f) IsLakeReconCompleted = true;
                 }
+                else
+                {
+                    // Three CONTINUOUS seconds in the survey corridor are required.
+                    LakeReconProgress = 0f;
+                }
             }
         }
 

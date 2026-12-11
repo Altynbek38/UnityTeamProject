@@ -23,13 +23,17 @@ namespace BushPilot.UI
         private Text _cargoStatusText;
         private GameObject _airdropBanner;
         private Text _airdropBannerText;
+        private Image _airdropBannerBg;
+        private GameObject _lakePanel;
+        private Image _lakeFill;
+        private Text _lakeText;
         private GameObject _receiptPanel;
         private Text _receiptBodyText;
 
         private void Start()
         {
-            _aircraft = FindFirstObjectByType<AircraftController>();
-            _missionManager = FindFirstObjectByType<MissionManager>();
+            _aircraft = FindAnyObjectByType<AircraftController>();
+            _missionManager = FindAnyObjectByType<MissionManager>();
             if (_aircraft != null)
             {
                 _cargoBay = _aircraft.GetComponent<CargoBay>();
@@ -37,6 +41,9 @@ namespace BushPilot.UI
             }
 
             BuildUi();
+            // All new systems bootstrap themselves; no Mission02 scene changes necessary.
+            if (GetComponent<FlightRandomEvents>() == null) gameObject.AddComponent<FlightRandomEvents>();
+            if (GetComponent<PilotRadioComms>() == null) gameObject.AddComponent<PilotRadioComms>();
             if (_missionManager != null) _missionManager.OnDeliveryCompleted += ShowReceipt;
         }
 
@@ -74,25 +81,59 @@ namespace BushPilot.UI
                 ? (_cargoBay.IsAirdropLanded ? $" | DROP: {_cargoBay.AirdropGradeLabel} ({_cargoBay.AirdropDistanceMeters:0}M)"
                    : (_cargoBay.IsAirdropDropped ? " | CRATE FALLING..." : " | AIRDROP [G]"))
                 : (c.IsLakeRecon
-                    ? (_cargoBay.IsLakeReconCompleted ? " | <color=#55FF88>LAKE PHOTO OK!</color>" : $" | LAKE <52M: {_cargoBay.LakeReconProgress * 100f:0}%")
+                    ? (_cargoBay.IsLakeReconCompleted ? " | <color=#55FF88>LAKE PHOTO OK!</color>" : $" | LAKE <68M: {_cargoBay.LakeReconProgress * 100f:0}%")
                     : (c.IsVolatile ? " | <color=#FF5555>MAX BANK 48°!</color>" : string.Empty));
 
             _cargoStatusText.text =
                 $"<color=#FFBB44>{c.cargoName.ToUpperInvariant()}</color>  |  {weightTxt}\n" +
                 $"INTEGRITY <color={intColor}>{_cargoBay.IntegrityPercent:0}%</color>  |  TIME {remaining:0}S{extraStatus}";
 
-            bool hasFeedback = _dropSystem != null && _dropSystem.FeedbackTimer > 0f;
-            bool nearDropZone = _dropSystem != null && _dropSystem.CanDropNow && _dropSystem.DistanceToDropZone < 180f;
-            bool showBanner = hasFeedback || nearDropZone;
-
-            if (_airdropBanner != null && _airdropBanner.activeSelf != showBanner)
-                _airdropBanner.SetActive(showBanner);
-
+            bool feedback = _dropSystem != null && _dropSystem.FeedbackTimer > 0f;
+            float distance = _dropSystem != null ? _dropSystem.DistanceToDropZone : 9999f;
+            bool approaching = _dropSystem != null && _dropSystem.CanDropNow && distance < 450f;
+            bool showBanner = feedback || approaching;
+            if (_airdropBanner != null) _airdropBanner.SetActive(showBanner);
             if (showBanner && _airdropBannerText != null)
             {
-                _airdropBannerText.text = hasFeedback
-                    ? _dropSystem.LastFeedbackMessage
-                    : $"OVER CAMP DROP ZONE ({_dropSystem.DistanceToDropZone:0}M) — PRESS [G] TO DROP CARGO!";
+                if (feedback)
+                {
+                    _airdropBannerText.text = _dropSystem.LastFeedbackMessage;
+                    _airdropBannerBg.color = new Color(.13f, .41f, .42f, .96f);
+                }
+                else if (distance > 200f)
+                {
+                    _airdropBannerText.text = $"CAMP AHEAD  •  {distance:0}m   |   ALIGN WITH ORANGE SMOKE";
+                    _airdropBannerBg.color = new Color(.53f, .35f, .09f, .96f);
+                }
+                else if (distance >= 80f)
+                {
+                    _airdropBannerText.text = $"RECOMMENDED DROP WINDOW   •   {distance:0}m   |   PRESS [G]";
+                    float pulse = .85f + .15f * Mathf.Sin(Time.unscaledTime * 8f);
+                    _airdropBannerBg.color = new Color(.05f, .48f * pulse, .31f * pulse, .97f);
+                }
+                else
+                {
+                    _airdropBannerText.text = $"OVER THE CAMP   •   {distance:0}m   |   DROP NOW [G]";
+                    _airdropBannerBg.color = new Color(.66f, .28f, .06f, .97f);
+                }
+            }
+
+            if (_lakePanel != null)
+            {
+                _lakePanel.SetActive(c.IsLakeRecon);
+                if (c.IsLakeRecon)
+                {
+                    float pct = _cargoBay.LakeReconProgress;
+                    _lakeFill.fillAmount = pct;
+                    float dist = Vector2.Distance(new Vector2(_aircraft.transform.position.x, _aircraft.transform.position.z),
+                        new Vector2(-560f, 640f));
+                    bool inCorridor = dist < 340f && _aircraft.Altitude < 68f;
+                    _lakeFill.color = _cargoBay.IsLakeReconCompleted ? MenuUiFactory.Green :
+                        (inCorridor ? MenuUiFactory.Gold : new Color(.35f, .56f, .67f));
+                    _lakeText.text = _cargoBay.IsLakeReconCompleted
+                        ? "TIMBER LAKE  /  PHOTOS CAPTURED  ✓"
+                        : $"LAKE PHOTO SCAN  {pct * 100f:0}%   •   ALT {_aircraft.Altitude:0}m / MAX 68m";
+                }
             }
         }
 
@@ -114,6 +155,8 @@ namespace BushPilot.UI
                 dropLine +
                 $"Fuel Eco Bonus ({r.FuelRemainingPercent:0}%):     +${r.FuelEcoBonus}\n" +
                 $"Time Bonus ({r.ElapsedSeconds:0}s):         +${r.TimeBonus}\n" +
+                (r.SpecialMissionBonus > 0 ? $"VIP Dispatch Challenge:      +${r.SpecialMissionBonus}\n" : "") +
+                $"Streak Bonus (x{r.StreakMultiplier:0.00}):         +${r.StreakBonus}\n" +
                 $"--------------------------------------\n" +
                 $"<color=#55FF88>TOTAL PAYOUT:             ${r.TotalPayout}</color>";
 
@@ -138,10 +181,29 @@ namespace BushPilot.UI
                 root, "AirdropCueBanner", new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
                 new Vector2(0f, -152f), new Vector2(560f, 36f), new Color(0.85f, 0.36f, 0.05f, 0.95f));
             _airdropBannerText = HudElementFactory.CreateLabel(dropCue, font, "DropCueTxt", "", 13, FontStyle.Bold, Color.white, Vector2.zero, new Vector2(540f, 30f));
+            _airdropBannerBg = dropCue.GetComponent<Image>();
             _airdropBanner = dropCue.gameObject;
             _airdropBanner.SetActive(false);
 
-            // 3. Itemized Delivery Receipt Modal
+            // 3. Timber Lake three-second continuous scan: unobtrusive, color-coded HUD.
+            RectTransform scan = HudElementFactory.CreatePanel(root, "LakeScanHUD", new Vector2(0f, 1f), new Vector2(0f, 1f),
+                new Vector2(24f, -84f), new Vector2(436f, 58f), new Color(.035f, .065f, .09f, .94f));
+            _lakeText = HudElementFactory.CreateLabel(scan, font, "LakeScanText", "LAKE PHOTO SCAN", 12,
+                FontStyle.Bold, MenuUiFactory.Cream, new Vector2(0f, 11f), new Vector2(412f, 26f));
+            RectTransform progressTrack = HudElementFactory.CreatePanel(scan, "ScanTrack", new Vector2(.5f, .5f),
+                new Vector2(.5f, .5f), new Vector2(0f, -16f), new Vector2(400f, 8f), new Color(.12f, .18f, .22f));
+            RectTransform fill = HudElementFactory.CreatePanel(progressTrack, "ScanFill", new Vector2(.5f, .5f),
+                new Vector2(.5f, .5f), Vector2.zero, new Vector2(400f, 8f), MenuUiFactory.Gold);
+            _lakeFill = fill.GetComponent<Image>();
+            _lakeFill.sprite = HudElementFactory.GetWhiteSprite();
+            _lakeFill.type = Image.Type.Filled;
+            _lakeFill.fillMethod = Image.FillMethod.Horizontal;
+            _lakeFill.fillOrigin = (int)Image.OriginHorizontal.Left;
+            _lakeFill.fillAmount = 0f;
+            _lakePanel = scan.gameObject;
+            _lakePanel.SetActive(false);
+
+            // 4. Itemized Delivery Receipt Modal
             RectTransform receipt = HudElementFactory.CreatePanel(
                 root, "DeliveryReceipt", new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
                 Vector2.zero, new Vector2(470f, 370f), new Color(0.06f, 0.09f, 0.14f, 0.96f), true);
@@ -149,9 +211,9 @@ namespace BushPilot.UI
             _receiptBodyText = HudElementFactory.CreateLabel(receipt, font, "RecBody", "", 13, FontStyle.Bold, Color.white, new Vector2(0f, 12f), new Vector2(420f, 230f), TextAnchor.UpperLeft);
 
             MenuUiFactory.CreateButton(receipt, "NEXT LEG • DISPATCH MAP", new Vector2(0.5f, 0f), new Vector2(-108f, 38f), new Vector2(214f, 42f), true,
-                () => { _receiptPanel.SetActive(false); FindFirstObjectByType<BushPilotGameMenu>()?.OpenDispatchMap(); }, 13);
+                () => { _receiptPanel.SetActive(false); FindAnyObjectByType<BushPilotGameMenu>()?.OpenDispatchMap(); }, 13);
             MenuUiFactory.CreateButton(receipt, "MAIN MENU", new Vector2(0.5f, 0f), new Vector2(112f, 38f), new Vector2(196f, 42f), false,
-                () => { _receiptPanel.SetActive(false); FindFirstObjectByType<BushPilotGameMenu>()?.OpenMainMenu(); }, 13);
+                () => { _receiptPanel.SetActive(false); FindAnyObjectByType<BushPilotGameMenu>()?.OpenMainMenu(); }, 13);
 
             _receiptPanel = receipt.gameObject;
             _receiptPanel.SetActive(false);

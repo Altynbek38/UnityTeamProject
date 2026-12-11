@@ -21,6 +21,9 @@ namespace BushPilot.Cargo
         public int AirdropBonus;
         public int FuelEcoBonus;
         public float FuelRemainingPercent;
+        public int SpecialMissionBonus;
+        public int StreakBonus;
+        public float StreakMultiplier;
         public int TotalPayout;
     }
 
@@ -84,6 +87,9 @@ namespace BushPilot.Cargo
                 AirdropBonus = airdropBonus,
                 FuelEcoBonus = fuelEcoBonus,
                 FuelRemainingPercent = fuelRemainingPercent,
+                SpecialMissionBonus = 0,
+                StreakBonus = 0,
+                StreakMultiplier = 1f,
                 TotalPayout = total
             };
         }

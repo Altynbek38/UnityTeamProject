@@ -41,6 +41,8 @@ namespace BushPilot.UI
                 22, MenuUiFactory.Cream, top, new Vector2(-180f, -38f), new Vector2(820f, 34f), FontStyle.Bold, TextAnchor.MiddleLeft);
             MenuUiFactory.CreateCrispText(board, "Bank", $"BANK <color=#FFCC44>${PilotProgression.BankBalance}</color>   |   FUEL {fuelPct:0}%",
                 18, MenuUiFactory.Cream, top, new Vector2(360f, -38f), new Vector2(440f, 32f), FontStyle.Bold, TextAnchor.MiddleRight);
+            MenuUiFactory.CreateCrispText(board, "Career", $"{PilotProgression.PilotRankTitle}  •  STREAK {PilotProgression.CurrentStreak} (x{PilotProgression.StreakMultiplier:0.00})  •  {PilotProgression.CompletedDeliveries} COMPLETED",
+                13, MenuUiFactory.Gold, top, new Vector2(350f, -78f), new Vector2(540f, 26f), FontStyle.Bold, TextAnchor.MiddleRight);
 
             CargoContract active = cargoBay != null ? cargoBay.ActiveContract : null;
             int originIdx = network != null ? network.CurrentAirstripIndex : 0;
@@ -117,12 +119,20 @@ namespace BushPilot.UI
                 string destName = network != null && network.Airstrips.Count > cDest ? network.Airstrips[cDest].runwayName : "Outpost";
                 float km = network != null ? network.GetRouteDistanceKm(originIdx, cDest) : 2.5f;
 
-                string line = $"{c.contractTitle}  <color=#FFCC44>${c.baseReward}</color>   <color=#88CCFF>[{c.GetTagLabel()}]</color>\n" +
-                              $"<color=#AABBCC>→ {destName} ({km:F1} km)  •  {c.weightKg:0} kg  •  {c.timeLimitSeconds:0}s</color>";
+                int unlockAt = PilotProgression.DeliveriesToUnlock(c.contractId);
+                bool unlocked = PilotProgression.CanLaunchContract(c.contractId);
+                string line = unlocked
+                    ? $"{c.contractTitle}  <color=#FFCC44>${c.baseReward}</color>   <color=#88CCFF>[{c.GetTagLabel()}]</color>\n" +
+                      $"<color=#AABBCC>→ {destName} ({km:F1} km)  •  {c.weightKg:0} kg  •  {c.timeLimitSeconds:0}s</color>"
+                    : $"{c.contractTitle}  <color=#8899AA>[CLASSIFIED / LOCKED]</color>\n" +
+                      $"<color=#AABBCC>COMPLETE {unlockAt} DELIVERIES TO UNLOCK  •  {PilotProgression.CompletedDeliveries}/{unlockAt}</color>";
 
-                MenuUiFactory.CreateButton(board, line, rightTop, new Vector2(-315f, -118f - i * 74f), new Vector2(580f, 64f),
-                    false, () => { cargoBay?.SelectContract(idx); onRefresh?.Invoke(); }, 13, TextAnchor.MiddleLeft,
-                    sel ? MenuUiFactory.CardSelected : MenuUiFactory.CardBg);
+                Button contractButton = MenuUiFactory.CreateButton(board, line, rightTop,
+                    new Vector2(-315f, -118f - i * 74f), new Vector2(580f, 64f), false,
+                    () => { if (unlocked) { cargoBay?.SelectContract(idx); onRefresh?.Invoke(); } },
+                    13, TextAnchor.MiddleLeft,
+                    unlocked ? (sel ? MenuUiFactory.CardSelected : MenuUiFactory.CardBg) : new Color(.10f, .11f, .13f, .93f));
+                contractButton.interactable = unlocked;
             }
 
             CargoContract active = cargoBay != null ? cargoBay.ActiveContract : null;

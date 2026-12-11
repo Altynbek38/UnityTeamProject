@@ -83,7 +83,7 @@ namespace BushPilot.Cargo
                     110f, 0.55f, DeliveryType.RunwayUnload, ContractSpecialRule.StormIFR, 195f, 1550, 2),
 
                 Make("lake_recon", "06. Timber Lake Recon", "Survey Photographer",
-                    "Skim below 48m altitude over Timber Lake to capture aerial photos, then deliver the crew safely!",
+                    "Fly below 68m over Timber Lake for 3 continuous seconds to capture photos, then land safely!",
                     35f, 0.70f, DeliveryType.RunwayUnload, ContractSpecialRule.LakeRecon, 180f, 1250, 3)
             };
         }
