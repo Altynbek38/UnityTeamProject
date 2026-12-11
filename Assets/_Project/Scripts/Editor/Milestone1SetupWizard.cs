@@ -45,7 +45,7 @@ namespace BushPilot.Editor
     {
         private void OnPreprocessTexture()
         {
-            if (!assetPath.Contains("Resources/HUDGauges/")) return;
+            if (!assetPath.Contains("Resources/HUDGauges/") && !assetPath.Contains("Resources/MenuUI/")) return;
 
             TextureImporter importer = (TextureImporter)assetImporter;
             importer.textureType = TextureImporterType.Sprite;

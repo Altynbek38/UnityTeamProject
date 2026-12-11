@@ -5,14 +5,12 @@ using UnityEngine.InputSystem;
 namespace BushPilot.Input
 {
     /// <summary>
-    /// Action-Based Flight Input Adapter using Unity's New Input System (InputActionAsset & InputActionMap).
-    /// Binds to the 'Flight' action map (Pitch, Roll, Yaw, ThrottleStep, ThrottleSlider, Brake, CycleFlaps, SwitchCamera, Reset, Pause).
-    /// Supports both Keyboard and Logitech Extreme 3D Pro via InputAction bindings and AxisDeadzone processors.
+    /// Action-Based Flight Input Adapter using Unity's New Input System (FlightInputActions.inputactions).
+    /// Clones the InputActionAsset into an isolated runtime instance so it never conflicts with project-wide actions.
     /// </summary>
     public class FlightInputAdapter : MonoBehaviour
     {
         [Header("New Input System Asset")]
-        [Tooltip("Assign FlightInputActions or InputSystem_Actions asset. If empty, uses Project-Wide Actions or builds the Flight action map automatically.")]
         [SerializeField] private InputActionAsset _inputActionsAsset;
 
         [Header("Calibration & Feel")]
@@ -22,22 +20,19 @@ namespace BushPilot.Input
         [SerializeField] private bool _invertPitch = false;
         [SerializeField] private bool _invertThrottleSlider = true;
 
-        // Normalized Flight Control Outputs
         public float Pitch { get; private set; }
         public float Roll { get; private set; }
         public float Yaw { get; private set; }
         public float Throttle { get; private set; }
         public bool IsBraking { get; private set; }
-
-        // Flaps state: 0 = 0°, 1 = 15° (Takeoff/Approach), 2 = 30° (Full Landing Flaps)
         public int FlapIndex { get; private set; }
         public int FlapAngleDegrees => FlapIndex * 15;
 
-        // One-frame discrete trigger flags (populated via InputAction.performed callbacks)
         public bool CameraSwitchPressed { get; private set; }
         public bool ResetPressed { get; private set; }
         public bool PausePressed { get; private set; }
         public bool FlapsCycledThisFrame { get; private set; }
+        public bool DropCargoPressed { get; private set; }
 
         public bool IsJoystickConnected => Joystick.current != null;
         public string ActiveDeviceName { get; private set; } = "Keyboard";
@@ -46,160 +41,125 @@ namespace BushPilot.Input
         public event Action OnCameraSwitchTriggered;
         public event Action OnResetTriggered;
         public event Action OnPauseTriggered;
+        public event Action OnDropCargoTriggered;
 
-        private InputActionAsset _runtimeAssetInstance;
+        private readonly JoystickThrottleReader _sliderReader = new JoystickThrottleReader();
+        private InputActionAsset _runtimeAsset;
         private InputActionMap _flightMap;
-        private InputAction _pitchAction;
-        private InputAction _rollAction;
-        private InputAction _yawAction;
-        private InputAction _throttleStepAction;
-        private InputAction _throttleSliderAction;
-        private InputAction _brakeAction;
-        private InputAction _cycleFlapsAction;
-        private InputAction _switchCameraAction;
-        private InputAction _resetAction;
-        private InputAction _pauseAction;
+        private InputAction _pitch, _roll, _yaw, _throttleStep, _throttleSlider;
+        private InputAction _brake, _cycleFlaps, _switchCamera, _reset, _pause, _dropCargo;
 
-        private bool _cameraSwitchQueued;
-        private bool _resetQueued;
-        private bool _pauseQueued;
-        private bool _flapsQueued;
+        private bool _camQueued, _resetQueued, _pauseQueued, _flapsQueued, _dropQueued;
 
-        private float _lastSliderNormalized;
-        private bool _sliderInitialized;
-
-        private void Awake()
-        {
-            InitializeInputActions();
-        }
+        private void Awake() => InitializeActions();
 
         private void OnEnable()
         {
-            if (_flightMap == null)
-            {
-                InitializeInputActions();
-            }
-
+            InitializeActions();
             _flightMap?.Enable();
-            SubscribeCallbacks();
+            BindCallbacks(true);
             InputSystem.onDeviceChange += HandleDeviceChange;
         }
 
         private void OnDisable()
         {
-            UnsubscribeCallbacks();
+            BindCallbacks(false);
             _flightMap?.Disable();
             InputSystem.onDeviceChange -= HandleDeviceChange;
         }
 
         private void OnDestroy()
         {
-            UnsubscribeCallbacks();
-            if (_flightMap != null)
+            BindCallbacks(false);
+            _flightMap?.Disable();
+            if (_runtimeAsset != null)
             {
-                _flightMap.Disable();
-            }
-            if (_runtimeAssetInstance != null)
-            {
-                _runtimeAssetInstance.Disable();
-                Destroy(_runtimeAssetInstance);
-                _runtimeAssetInstance = null;
+                _runtimeAsset.Disable();
+                Destroy(_runtimeAsset);
+                _runtimeAsset = null;
             }
             _flightMap = null;
         }
 
-        private void InitializeInputActions()
+        private void InitializeActions()
         {
             if (_flightMap != null) return;
 
-            // 1. Clone serialized asset (or Project-Wide InputSystem.actions) into a dedicated runtime instance
-            // so enabling/disabling our Flight map never corrupts the shared project-wide InputActionState!
-            InputActionAsset sourceAsset = _inputActionsAsset != null ? _inputActionsAsset : InputSystem.actions;
-            if (sourceAsset != null)
+            InputActionAsset source = _inputActionsAsset != null ? _inputActionsAsset : InputSystem.actions;
+            if (source != null)
             {
-                _runtimeAssetInstance = Instantiate(sourceAsset);
-                _flightMap = _runtimeAssetInstance.FindActionMap("Flight", false);
+                _runtimeAsset = Instantiate(source);
+                _flightMap = _runtimeAsset.FindActionMap("Flight", false);
             }
-
-            // 2. If not found in asset, construct the canonical Action Map so it never fails at runtime
             if (_flightMap == null)
             {
-                _flightMap = BuildRuntimeFlightActionMap();
+                Debug.LogError("[FlightInputAdapter] Missing 'Flight' ActionMap. Assign FlightInputActions.inputactions.");
+                return;
             }
 
-            _pitchAction = _flightMap.FindAction("Pitch", false);
-            _rollAction = _flightMap.FindAction("Roll", false);
-            _yawAction = _flightMap.FindAction("Yaw", false);
-            _throttleStepAction = _flightMap.FindAction("ThrottleStep", false);
-            _throttleSliderAction = _flightMap.FindAction("ThrottleSlider", false);
-            _brakeAction = _flightMap.FindAction("Brake", false);
-            _cycleFlapsAction = _flightMap.FindAction("CycleFlaps", false);
-            _switchCameraAction = _flightMap.FindAction("SwitchCamera", false);
-            _resetAction = _flightMap.FindAction("Reset", false);
-            _pauseAction = _flightMap.FindAction("Pause", false);
+            _pitch = _flightMap.FindAction("Pitch", false);
+            _roll = _flightMap.FindAction("Roll", false);
+            _yaw = _flightMap.FindAction("Yaw", false);
+            _throttleStep = _flightMap.FindAction("ThrottleStep", false);
+            _throttleSlider = _flightMap.FindAction("ThrottleSlider", false);
+            _brake = _flightMap.FindAction("Brake", false);
+            _cycleFlaps = _flightMap.FindAction("CycleFlaps", false);
+            _switchCamera = _flightMap.FindAction("SwitchCamera", false);
+            _reset = _flightMap.FindAction("Reset", false);
+            _pause = _flightMap.FindAction("Pause", false);
+            _dropCargo = _flightMap.FindAction("DropCargo", false);
 
-            // Ensure CycleFlaps exists (only add while disabled so InputActionState stays valid)
-            if (_cycleFlapsAction == null && !_flightMap.enabled)
+            // Ensure DropCargo [G] / Joystick Button 4 exists even if an older .inputactions asset is assigned
+            if (_dropCargo == null && !_flightMap.enabled)
             {
-                _cycleFlapsAction = _flightMap.AddAction("CycleFlaps", InputActionType.Button);
-                _cycleFlapsAction.AddBinding("<Keyboard>/v");
-                _cycleFlapsAction.AddBinding("<Joystick>/button2");
+                _dropCargo = _flightMap.AddAction("DropCargo", InputActionType.Button);
+                _dropCargo.AddBinding("<Keyboard>/g");
+                _dropCargo.AddBinding("<Joystick>/button4");
             }
         }
 
-        private void SubscribeCallbacks()
+        private void BindCallbacks(bool subscribe)
         {
-            if (_switchCameraAction != null) _switchCameraAction.performed += OnSwitchCameraPerformed;
-            if (_resetAction != null) _resetAction.performed += OnResetPerformed;
-            if (_pauseAction != null) _pauseAction.performed += OnPausePerformed;
-            if (_cycleFlapsAction != null) _cycleFlapsAction.performed += OnCycleFlapsPerformed;
+            if (subscribe)
+            {
+                if (_switchCamera != null) _switchCamera.performed += HandleCamera;
+                if (_reset != null) _reset.performed += HandleReset;
+                if (_pause != null) _pause.performed += HandlePause;
+                if (_cycleFlaps != null) _cycleFlaps.performed += HandleFlaps;
+                if (_dropCargo != null) _dropCargo.performed += HandleDropCargo;
+            }
+            else
+            {
+                if (_switchCamera != null) _switchCamera.performed -= HandleCamera;
+                if (_reset != null) _reset.performed -= HandleReset;
+                if (_pause != null) _pause.performed -= HandlePause;
+                if (_cycleFlaps != null) _cycleFlaps.performed -= HandleFlaps;
+                if (_dropCargo != null) _dropCargo.performed -= HandleDropCargo;
+            }
         }
 
-        private void UnsubscribeCallbacks()
-        {
-            if (_switchCameraAction != null) _switchCameraAction.performed -= OnSwitchCameraPerformed;
-            if (_resetAction != null) _resetAction.performed -= OnResetPerformed;
-            if (_pauseAction != null) _pauseAction.performed -= OnPausePerformed;
-            if (_cycleFlapsAction != null) _cycleFlapsAction.performed -= OnCycleFlapsPerformed;
-        }
+        private void HandleCamera(InputAction.CallbackContext ctx) { _camQueued = true; TrackDevice(ctx.control?.device); OnCameraSwitchTriggered?.Invoke(); }
+        private void HandleReset(InputAction.CallbackContext ctx) { _resetQueued = true; TrackDevice(ctx.control?.device); OnResetTriggered?.Invoke(); }
+        private void HandlePause(InputAction.CallbackContext ctx) { _pauseQueued = true; TrackDevice(ctx.control?.device); OnPauseTriggered?.Invoke(); }
+        private void HandleDropCargo(InputAction.CallbackContext ctx) { _dropQueued = true; TrackDevice(ctx.control?.device); OnDropCargoTriggered?.Invoke(); }
 
-        private void OnSwitchCameraPerformed(InputAction.CallbackContext ctx)
-        {
-            _cameraSwitchQueued = true;
-            UpdateActiveDevice(ctx.control?.device);
-            OnCameraSwitchTriggered?.Invoke();
-        }
-
-        private void OnResetPerformed(InputAction.CallbackContext ctx)
-        {
-            _resetQueued = true;
-            UpdateActiveDevice(ctx.control?.device);
-            OnResetTriggered?.Invoke();
-        }
-
-        private void OnPausePerformed(InputAction.CallbackContext ctx)
-        {
-            _pauseQueued = true;
-            UpdateActiveDevice(ctx.control?.device);
-            OnPauseTriggered?.Invoke();
-        }
-
-        private void OnCycleFlapsPerformed(InputAction.CallbackContext ctx)
+        private void HandleFlaps(InputAction.CallbackContext ctx)
         {
             _flapsQueued = true;
-            FlapIndex = (FlapIndex + 1) % 3; // Cycles 0° -> 15° -> 30° -> 0°
-            UpdateActiveDevice(ctx.control?.device);
+            FlapIndex = (FlapIndex + 1) % 3;
+            TrackDevice(ctx.control?.device);
             OnFlapsChanged?.Invoke(FlapAngleDegrees);
         }
 
         private void HandleDeviceChange(InputDevice device, InputDeviceChange change)
         {
-            if (device is Joystick && (change == InputDeviceChange.Removed || change == InputDeviceChange.Disconnected))
+            if (device is not Joystick) return;
+            if (change == InputDeviceChange.Removed || change == InputDeviceChange.Disconnected)
             {
                 ActiveDeviceName = "Keyboard (Fallback)";
-                _sliderInitialized = false;
+                _sliderReader.Reset();
             }
-            else if (device is Joystick && (change == InputDeviceChange.Added || change == InputDeviceChange.Reconnected))
+            else if (change == InputDeviceChange.Added || change == InputDeviceChange.Reconnected)
             {
                 ActiveDeviceName = device.displayName;
             }
@@ -207,107 +167,46 @@ namespace BushPilot.Input
 
         private void Update()
         {
-            // Consume queued event-driven button triggers for this frame
-            CameraSwitchPressed = _cameraSwitchQueued;
-            ResetPressed = _resetQueued;
-            PausePressed = _pauseQueued;
-            FlapsCycledThisFrame = _flapsQueued;
+            ConsumeQueuedTriggers();
 
-            _cameraSwitchQueued = false;
-            _resetQueued = false;
-            _pauseQueued = false;
-            _flapsQueued = false;
+            float rawPitch = _pitch != null ? _pitch.ReadValue<float>() : 0f;
+            float rawRoll = _roll != null ? _roll.ReadValue<float>() : 0f;
+            float rawYaw = _yaw != null ? _yaw.ReadValue<float>() : 0f;
 
-            // Read continuous Value actions via InputAction.ReadValue<float>()
-            float rawPitch = _pitchAction != null ? _pitchAction.ReadValue<float>() : 0f;
-            float rawRoll = _rollAction != null ? _rollAction.ReadValue<float>() : 0f;
-            float rawYaw = _yawAction != null ? _yawAction.ReadValue<float>() : 0f;
+            if (_pitch?.activeControl != null) TrackDevice(_pitch.activeControl.device);
+            else if (_roll?.activeControl != null) TrackDevice(_roll.activeControl.device);
 
-            if (_pitchAction?.activeControl != null) UpdateActiveDevice(_pitchAction.activeControl.device);
-            else if (_rollAction?.activeControl != null) UpdateActiveDevice(_rollAction.activeControl.device);
+            float curvedPitch = ApplyCurve(rawPitch);
+            Pitch = _invertPitch ? -curvedPitch : curvedPitch;
+            Roll = ApplyCurve(rawRoll);
+            Yaw = ApplyCurve(rawYaw);
 
-            float processedPitch = ApplyCurveAndDeadzone(rawPitch);
-            Pitch = _invertPitch ? -processedPitch : processedPitch;
-            Roll = ApplyCurveAndDeadzone(rawRoll);
-            Yaw = ApplyCurveAndDeadzone(rawYaw);
-
-            // Step Throttle Action (R/F or Shift/Ctrl composite axis)
-            float throttleStep = _throttleStepAction != null ? _throttleStepAction.ReadValue<float>() : 0f;
-            if (Mathf.Abs(throttleStep) > 0.01f)
+            float step = _throttleStep != null ? _throttleStep.ReadValue<float>() : 0f;
+            if (Mathf.Abs(step) > 0.01f)
             {
-                Throttle = Mathf.Clamp01(Throttle + throttleStep * _throttleStepRate * Time.deltaTime);
-                if (_throttleStepAction?.activeControl != null)
-                {
-                    UpdateActiveDevice(_throttleStepAction.activeControl.device);
-                }
+                Throttle = Mathf.Clamp01(Throttle + step * _throttleStepRate * Time.deltaTime);
+                TrackDevice(_throttleStep?.activeControl?.device);
             }
 
-            // Analog Throttle Slider Action (Logitech Extreme 3D Pro base lever)
-            if (IsJoystickConnected)
+            if (_sliderReader.TryReadSliderDelta(_throttleSlider, _invertThrottleSlider, out float sliderVal))
             {
-                float rawSlider = 0f;
-                bool hasSliderValue = false;
-
-                // 1. Read via New Input System InputAction first
-                if (_throttleSliderAction != null && _throttleSliderAction.activeControl != null)
-                {
-                    rawSlider = _throttleSliderAction.ReadValue<float>();
-                    hasSliderValue = true;
-                }
-                // 2. Fallback to direct AxisControl on Joystick.current if the InputAction asset binding path didn't match this HID layout
-                else if (Joystick.current != null)
-                {
-                    string[] sliderPaths = { "slider", "throttle", "dial", "z" };
-                    foreach (string path in sliderPaths)
-                    {
-                        if (path == "z" && Joystick.current.twist != null && Joystick.current.twist.name == "z")
-                        {
-                            continue;
-                        }
-                        if (Joystick.current.TryGetChildControl<UnityEngine.InputSystem.Controls.AxisControl>(path) is var axis && axis != null)
-                        {
-                            rawSlider = axis.ReadValue();
-                            hasSliderValue = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (hasSliderValue)
-                {
-                    // Logitech Extreme 3D Pro slider reports [-1..+1] (or [0..1] depending on driver)
-                    float normalized = (rawSlider + 1f) * 0.5f;
-                    normalized = Mathf.Clamp01(normalized);
-                    if (_invertThrottleSlider)
-                    {
-                        normalized = 1f - normalized;
-                    }
-
-                    if (!_sliderInitialized)
-                    {
-                        _lastSliderNormalized = normalized;
-                        _sliderInitialized = true;
-                    }
-                    else if (Mathf.Abs(normalized - _lastSliderNormalized) > 0.012f)
-                    {
-                        Throttle = normalized;
-                        _lastSliderNormalized = normalized;
-                        if (Joystick.current != null) ActiveDeviceName = Joystick.current.displayName;
-                    }
-                }
-            }
-            else
-            {
-                _sliderInitialized = false;
+                Throttle = sliderVal;
+                TrackDevice(Joystick.current);
             }
 
-            IsBraking = _brakeAction != null && _brakeAction.IsPressed();
+            IsBraking = _brake != null && _brake.IsPressed();
         }
 
-        public void SetThrottleImmediate(float value)
+        private void ConsumeQueuedTriggers()
         {
-            Throttle = Mathf.Clamp01(value);
+            CameraSwitchPressed = _camQueued; _camQueued = false;
+            ResetPressed = _resetQueued; _resetQueued = false;
+            PausePressed = _pauseQueued; _pauseQueued = false;
+            FlapsCycledThisFrame = _flapsQueued; _flapsQueued = false;
+            DropCargoPressed = _dropQueued; _dropQueued = false;
         }
+
+        public void SetThrottleImmediate(float value) => Throttle = Mathf.Clamp01(value);
 
         public void ResetFlaps()
         {
@@ -315,89 +214,17 @@ namespace BushPilot.Input
             OnFlapsChanged?.Invoke(0);
         }
 
-        private float ApplyCurveAndDeadzone(float value)
+        private float ApplyCurve(float value)
         {
             float abs = Mathf.Abs(value);
-            if (abs < _deadzone)
-            {
-                return 0f;
-            }
-
-            float normalized = (abs - _deadzone) / (1f - _deadzone);
-            float curved = Mathf.Pow(Mathf.Clamp01(normalized), 1f / Mathf.Max(0.3f, _sensitivity));
-            return Mathf.Sign(value) * curved;
+            if (abs < _deadzone) return 0f;
+            float norm = (abs - _deadzone) / (1f - _deadzone);
+            return Mathf.Sign(value) * Mathf.Pow(Mathf.Clamp01(norm), 1f / Mathf.Max(0.3f, _sensitivity));
         }
 
-        private void UpdateActiveDevice(InputDevice device)
+        private void TrackDevice(InputDevice device)
         {
-            if (device == null) return;
-            ActiveDeviceName = device is Keyboard ? "Keyboard" : device.displayName;
-        }
-
-        private InputActionMap BuildRuntimeFlightActionMap()
-        {
-            string deadzoneProc = $"AxisDeadzone(min={_deadzone.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)},max=0.95)";
-            InputActionMap map = new InputActionMap("Flight");
-
-            InputAction pitch = map.AddAction("Pitch", InputActionType.Value);
-            pitch.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/s")
-                .With("Positive", "<Keyboard>/w");
-            pitch.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/downArrow")
-                .With("Positive", "<Keyboard>/upArrow");
-            pitch.AddBinding("<Joystick>/stick/y").WithProcessor(deadzoneProc);
-            pitch.AddBinding("<Gamepad>/leftStick/y").WithProcessor(deadzoneProc);
-
-            InputAction roll = map.AddAction("Roll", InputActionType.Value);
-            roll.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/a")
-                .With("Positive", "<Keyboard>/d");
-            roll.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/leftArrow")
-                .With("Positive", "<Keyboard>/rightArrow");
-            roll.AddBinding("<Joystick>/stick/x").WithProcessor(deadzoneProc);
-            roll.AddBinding("<Gamepad>/leftStick/x").WithProcessor(deadzoneProc);
-
-            InputAction yaw = map.AddAction("Yaw", InputActionType.Value);
-            yaw.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/q")
-                .With("Positive", "<Keyboard>/e");
-            yaw.AddBinding("<Joystick>/twist").WithProcessor(deadzoneProc);
-            yaw.AddBinding("<Joystick>/rz").WithProcessor(deadzoneProc);
-
-            InputAction throttleStep = map.AddAction("ThrottleStep", InputActionType.Value);
-            throttleStep.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/f")
-                .With("Positive", "<Keyboard>/r");
-            throttleStep.AddCompositeBinding("1DAxis")
-                .With("Negative", "<Keyboard>/leftCtrl")
-                .With("Positive", "<Keyboard>/leftShift");
-
-            InputAction throttleSlider = map.AddAction("ThrottleSlider", InputActionType.Value);
-            throttleSlider.AddBinding("<Joystick>/slider");
-
-            InputAction brake = map.AddAction("Brake", InputActionType.Button);
-            brake.AddBinding("<Keyboard>/space");
-            brake.AddBinding("<Joystick>/trigger");
-
-            InputAction flaps = map.AddAction("CycleFlaps", InputActionType.Button);
-            flaps.AddBinding("<Keyboard>/v");
-            flaps.AddBinding("<Joystick>/button2");
-
-            InputAction cam = map.AddAction("SwitchCamera", InputActionType.Button);
-            cam.AddBinding("<Keyboard>/c");
-            cam.AddBinding("<Joystick>/button3");
-
-            InputAction reset = map.AddAction("Reset", InputActionType.Button);
-            reset.AddBinding("<Keyboard>/t");
-            reset.AddBinding("<Keyboard>/backspace");
-            reset.AddBinding("<Joystick>/button5");
-
-            InputAction pause = map.AddAction("Pause", InputActionType.Button);
-            pause.AddBinding("<Keyboard>/escape");
-
-            return map;
+            if (device != null) ActiveDeviceName = device is Keyboard ? "Keyboard" : device.displayName;
         }
     }
 }

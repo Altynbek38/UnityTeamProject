@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using BushPilot.Cargo;
 using BushPilot.Flight;
+using BushPilot.Progression;
+using BushPilot.VFX;
 using UnityEngine;
 
 namespace BushPilot.Missions
@@ -9,85 +12,20 @@ namespace BushPilot.Missions
     {
         Ready = 0,
         Flying = 1,
-        ApproachLanding = 2,
-        Success = 3,
-        Failed = 4
+        AirdropApproach = 2,
+        ApproachLanding = 3,
+        Success = 4,
+        Failed = 5
     }
 
     /// <summary>
-    /// Checkpoint ring trigger that activates sequentially in a flight route.
-    /// </summary>
-    [RequireComponent(typeof(Collider))]
-    public class Checkpoint : MonoBehaviour
-    {
-        [SerializeField] private int _orderIndex;
-        [SerializeField] private Renderer[] _visualRenderers;
-
-        private bool _isActiveTarget;
-        private bool _isCompleted;
-        private Action<Checkpoint> _onTriggeredCallback;
-
-        public int OrderIndex => _orderIndex;
-        public bool IsCompleted => _isCompleted;
-
-        public void Initialize(int index, Action<Checkpoint> onTriggered)
-        {
-            _orderIndex = index;
-            _onTriggeredCallback = onTriggered;
-            if (_visualRenderers == null || _visualRenderers.Length == 0)
-            {
-                _visualRenderers = GetComponentsInChildren<Renderer>();
-            }
-        }
-
-        public void SetCheckpointState(bool isNextTarget, bool isCompleted)
-        {
-            _isActiveTarget = isNextTarget;
-            _isCompleted = isCompleted;
-
-            gameObject.SetActive(!isCompleted);
-            if (isCompleted)
-            {
-                return;
-            }
-
-            // Highlight active target ring in bright gold/cyan, upcoming rings in semi-transparent blue
-            Color ringColor = isNextTarget ? new Color(1f, 0.78f, 0.1f, 1f) : new Color(0.2f, 0.65f, 0.95f, 0.45f);
-            if (_visualRenderers != null)
-            {
-                foreach (Renderer r in _visualRenderers)
-                {
-                    if (r != null && r.material != null)
-                    {
-                        r.material.color = ringColor;
-                    }
-                }
-            }
-        }
-
-        private void OnTriggerEnter(Collider other)
-        {
-            if (!_isActiveTarget || _isCompleted)
-            {
-                return;
-            }
-
-            AircraftController aircraft = other.GetComponentInParent<AircraftController>();
-            if (aircraft != null && !aircraft.IsCrashed)
-            {
-                _onTriggeredCallback?.Invoke(this);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Controls mission state flow: Ready -> Flying -> ApproachLanding -> Success / Failed.
+    /// State machine coordinating multi-airstrip legs (A -> B -> C -> D), checkpoints,
+    /// special contract rules (Airdrop, Volatile Nitro, Storm IFR, Lake Recon), and delivery payouts.
     /// </summary>
     public class MissionManager : MonoBehaviour
     {
         [Header("Mission Configuration")]
-        [SerializeField] private string _missionTitle = "01. Training Flight — Valley Delivery";
-        [SerializeField] private int _baseContractReward = 500;
+        [SerializeField] private string _missionTitle = "Skyway Valley Deliveries";
         [SerializeField] private List<Checkpoint> _checkpoints = new List<Checkpoint>();
         [SerializeField] private LandingZone _destinationRunway;
 
@@ -95,46 +33,67 @@ namespace BushPilot.Missions
         [SerializeField] private AircraftController _aircraft;
         [SerializeField] private LandingDetector _landingDetector;
 
+        private AirstripNetwork _network;
+        private CargoBay _cargoBay;
+        private CargoDropSystem _dropSystem;
+        private WeatherSystem _weather;
+        private PapiLightsController _papi;
+
         public string MissionTitle => _missionTitle;
         public MissionState CurrentState { get; private set; } = MissionState.Ready;
         public int CurrentCheckpointIndex { get; private set; }
         public int TotalCheckpoints => _checkpoints != null ? _checkpoints.Count : 0;
         public int EarnedReward { get; private set; }
-        public string StatusMessage { get; private set; } = "Increase Throttle (R / Slider) & Take Off!";
+        public int TotalBankBalance => PilotProgression.BankBalance;
+        public DeliveryReceipt LastReceipt { get; private set; }
+        public string StatusMessage { get; private set; } = "Select a Contract on the Dispatch Map!";
+        public AirstripNetwork Network => _network;
+        public LandingZone DestinationRunway => _destinationRunway;
+
+        public event Action<DeliveryReceipt> OnDeliveryCompleted;
 
         public Transform ActiveTargetTransform
         {
             get
             {
                 if (_checkpoints != null && CurrentCheckpointIndex < _checkpoints.Count && _checkpoints[CurrentCheckpointIndex] != null)
-                {
                     return _checkpoints[CurrentCheckpointIndex].transform;
-                }
-                if (_destinationRunway != null)
-                {
-                    return _destinationRunway.transform;
-                }
-                return null;
+
+                if (NeedsAirdropNow && _dropSystem != null && _dropSystem.ActiveDropZone != null)
+                    return _dropSystem.ActiveDropZone.transform;
+
+                return _destinationRunway != null ? _destinationRunway.transform : null;
             }
         }
 
-        public LandingZone DestinationRunway => _destinationRunway;
+        private bool NeedsAirdropNow =>
+            _cargoBay != null && _cargoBay.ActiveContract != null
+            && _cargoBay.ActiveContract.RequiresAirdrop && !_cargoBay.IsAirdropDropped;
 
         private void Start()
         {
-            if (_aircraft == null)
+            _network = GetComponent<AirstripNetwork>() ?? gameObject.AddComponent<AirstripNetwork>();
+            _weather = FindFirstObjectByType<WeatherSystem>() ?? gameObject.AddComponent<WeatherSystem>();
+            if (_aircraft == null) _aircraft = FindFirstObjectByType<AircraftController>();
+
+            if (_aircraft != null)
             {
-                _aircraft = FindFirstObjectByType<AircraftController>();
-            }
-            if (_landingDetector == null && _aircraft != null)
-            {
-                _landingDetector = _aircraft.GetComponent<LandingDetector>();
+                if (_landingDetector == null) _landingDetector = _aircraft.GetComponent<LandingDetector>();
+                _cargoBay = _aircraft.GetComponent<CargoBay>();
+                _dropSystem = _aircraft.GetComponent<CargoDropSystem>();
+                _papi = _aircraft.GetComponent<PapiLightsController>();
             }
 
             if (_landingDetector != null)
             {
                 _landingDetector.OnTouchdownEvaluated += HandleTouchdownEvaluated;
                 _landingDetector.OnLandingConfirmed += HandleLandingConfirmed;
+            }
+            if (_dropSystem != null) _dropSystem.OnCrateDropped += HandleCrateDropped;
+            if (_cargoBay != null)
+            {
+                _cargoBay.OnContractSelected += _ => UpdateStatusPrompt();
+                _cargoBay.OnVolatileDetonated += HandleVolatileExplosion;
             }
 
             ResetMission();
@@ -147,11 +106,13 @@ namespace BushPilot.Missions
                 _landingDetector.OnTouchdownEvaluated -= HandleTouchdownEvaluated;
                 _landingDetector.OnLandingConfirmed -= HandleLandingConfirmed;
             }
+            if (_dropSystem != null) _dropSystem.OnCrateDropped -= HandleCrateDropped;
+            if (_cargoBay != null) _cargoBay.OnVolatileDetonated -= HandleVolatileExplosion;
         }
 
         private void Update()
         {
-            if (_aircraft != null && _aircraft.Input != null && _aircraft.Input.ResetPressed)
+            if (_aircraft != null && !_aircraft.IsControlsLocked && _aircraft.Input != null && _aircraft.Input.ResetPressed)
             {
                 ResetMission();
                 return;
@@ -164,18 +125,31 @@ namespace BushPilot.Missions
             }
         }
 
-        public void ConfigureMission(
-            string title,
-            List<Checkpoint> checkpoints,
-            LandingZone destinationRunway,
-            AircraftController aircraft,
-            LandingDetector detector)
+        /// <summary>
+        /// Launches the currently selected contract from the pilot's CURRENT airstrip to the target airstrip.
+        /// </summary>
+        public void LaunchSelectedContract(int destinationAirstripIndex)
         {
-            _missionTitle = title;
-            _checkpoints = checkpoints;
-            _destinationRunway = destinationRunway;
-            _aircraft = aircraft;
-            _landingDetector = detector;
+            if (_network != null)
+            {
+                LandingZone newDest = _network.ConfigureFlightLeg(destinationAirstripIndex, _aircraft, _checkpoints);
+                if (newDest != null)
+                {
+                    _destinationRunway = newDest;
+                    _papi?.RetargetRunway(_destinationRunway);
+                }
+            }
+
+            CargoContract active = _cargoBay != null ? _cargoBay.ActiveContract : null;
+            _weather?.SetWeather(active != null && active.IsStormy);
+
+            // Auto-refuel free at home hub Valley Base (index 0); keep fuel state at remote outposts
+            if (_network != null && _network.CurrentAirstripIndex == 0)
+                _aircraft?.GetComponent<FuelSystem>()?.Refill();
+
+            _aircraft?.GetComponent<LandingDetector>()?.ResetLandingState();
+            _cargoBay?.ResetCargo();
+            ResetMission();
         }
 
         public void ResetMission()
@@ -192,99 +166,100 @@ namespace BushPilot.Missions
                     _checkpoints[i].SetCheckpointState(i == 0, false);
                 }
             }
-
             UpdateStatusPrompt();
         }
 
         private void OnCheckpointPassed(Checkpoint passed)
         {
-            if (passed.OrderIndex != CurrentCheckpointIndex)
-            {
-                return;
-            }
-
+            if (passed.OrderIndex != CurrentCheckpointIndex) return;
             passed.SetCheckpointState(false, true);
             CurrentCheckpointIndex++;
 
             if (CurrentCheckpointIndex < _checkpoints.Count)
             {
-                _checkpoints[CurrentCheckpointIndex].SetCheckpointState(true, false);
                 CurrentState = MissionState.Flying;
+                _checkpoints[CurrentCheckpointIndex]?.SetCheckpointState(true, false);
             }
             else
             {
-                CurrentState = MissionState.ApproachLanding;
+                CurrentState = NeedsAirdropNow ? MissionState.AirdropApproach : MissionState.ApproachLanding;
             }
-
             UpdateStatusPrompt();
         }
 
-        private void HandleTouchdownEvaluated(LandingGrade grade, float verticalSpeed, float angle)
+        private void HandleCrateDropped(CargoCrate crate)
+        {
+            if (CurrentCheckpointIndex >= TotalCheckpoints) CurrentState = MissionState.ApproachLanding;
+            UpdateStatusPrompt();
+        }
+
+        private void HandleVolatileExplosion(string reason)
+        {
+            if (CurrentState == MissionState.Failed) return;
+            CurrentState = MissionState.Failed;
+            _aircraft?.TriggerCrash();
+            _cargoBay?.StopTimer();
+            StatusMessage = $"{reason} Press [T] to Retry.";
+        }
+
+        private void HandleTouchdownEvaluated(LandingGrade grade, float vSpeed, float angle)
         {
             if (grade == LandingGrade.Crash)
             {
                 CurrentState = MissionState.Failed;
-                EarnedReward = 0;
+                _cargoBay?.StopTimer();
                 string reason = _landingDetector != null && !string.IsNullOrEmpty(_landingDetector.LastCrashReason)
-                    ? _landingDetector.LastCrashReason
-                    : $"V-Speed: {verticalSpeed:F1} m/s, Tilt: {angle:F0}°";
-                StatusMessage = $"CRASHED: {reason}. Press [T] or [Backspace] to Retry.";
+                    ? _landingDetector.LastCrashReason : $"V/S {vSpeed:F1} m/s, Tilt {angle:F0}°";
+                StatusMessage = $"CRASHED: {reason}. Press [T] to Retry.";
                 return;
             }
 
             if (CurrentCheckpointIndex < TotalCheckpoints)
-            {
-                StatusMessage = $"Touchdown ({grade}), but {TotalCheckpoints - CurrentCheckpointIndex} checkpoint(s) remaining! Take off again!";
-            }
+                StatusMessage = $"Touchdown ({grade}), {TotalCheckpoints - CurrentCheckpointIndex} waypoint(s) left — take off!";
+            else if (NeedsAirdropNow)
+                StatusMessage = "Drop cargo over the orange smoke Camp [G] before completing delivery!";
             else
-            {
-                StatusMessage = $"Touchdown: {grade}! Hold [SPACE / Trigger] to brake to a complete stop on the runway.";
-            }
+                StatusMessage = $"Touchdown: {grade}! Hold [SPACE / Trigger] to stop & unload cargo.";
         }
 
         private void HandleLandingConfirmed(LandingGrade grade, LandingZone zone)
         {
-            if (CurrentState == MissionState.Failed || CurrentState == MissionState.Success)
-            {
-                return;
-            }
-
-            if (CurrentCheckpointIndex < TotalCheckpoints)
-            {
-                StatusMessage = $"Stopped on {zone.runwayName}, but mission requires all {TotalCheckpoints} checkpoints first!";
-                return;
-            }
-
+            if (CurrentState == MissionState.Failed || CurrentState == MissionState.Success) return;
+            if (CurrentCheckpointIndex < TotalCheckpoints || NeedsAirdropNow) return;
             if (_destinationRunway != null && zone != _destinationRunway && !zone.isDestinationRunway)
             {
-                StatusMessage = $"Landed on {zone.runwayName}. Fly to destination: {_destinationRunway.runwayName}!";
+                StatusMessage = $"Landed at {zone.runwayName}. Deliver cargo to {_destinationRunway.runwayName}!";
                 return;
             }
 
             CurrentState = MissionState.Success;
-            float multiplier = grade switch
-            {
-                LandingGrade.Perfect => 1.5f,
-                LandingGrade.Good => 1.0f,
-                LandingGrade.Hard => 0.6f,
-                _ => 0f
-            };
+            _cargoBay?.StopTimer();
+            _network?.SetArrivedAtAirstrip(zone); // Pilot is now parked at THIS airstrip for the next leg!
 
-            EarnedReward = Mathf.RoundToInt(_baseContractReward * multiplier);
-            StatusMessage = $"MISSION COMPLETE! Landing: {grade} | Reward: ${EarnedReward}. Press [T] to Fly Again.";
+            CargoContract contract = _cargoBay != null ? _cargoBay.ActiveContract : null;
+            float integrity = _cargoBay != null ? _cargoBay.IntegrityPercent : 100f;
+            float elapsed = _cargoBay != null ? _cargoBay.ElapsedSeconds : 0f;
+            bool dropHit = _cargoBay != null && _cargoBay.IsAirdropDropped;
+            float dropDist = _cargoBay != null ? _cargoBay.AirdropDistanceMeters : 999f;
+            FuelSystem fuel = _aircraft != null ? _aircraft.GetComponent<FuelSystem>() : null;
+            float fuelPct = fuel != null ? fuel.FuelPercent : 100f;
+
+            LastReceipt = DeliveryPayoutCalculator.Calculate(contract, grade, integrity, elapsed, dropHit, dropDist, fuelPct);
+            EarnedReward = LastReceipt.TotalPayout;
+            PilotProgression.AddEarnings(EarnedReward);
+            StatusMessage = $"ARRIVED AT {zone.runwayName.ToUpperInvariant()}! Paid ${EarnedReward} — Pick Next Leg!";
+            OnDeliveryCompleted?.Invoke(LastReceipt);
         }
 
         private void UpdateStatusPrompt()
         {
-            if (TotalCheckpoints == 0 || CurrentCheckpointIndex >= TotalCheckpoints)
-            {
-                string runwayTitle = _destinationRunway != null ? _destinationRunway.runwayName : "Destination Runway";
-                StatusMessage = $"All Checkpoints Cleared! Land safely & stop on [{runwayTitle}].";
-            }
+            string rwy = _destinationRunway != null ? _destinationRunway.runwayName : "Destination";
+            if (CurrentCheckpointIndex < TotalCheckpoints)
+                StatusMessage = $"Waypoint {CurrentCheckpointIndex + 1}/{TotalCheckpoints} → {rwy}";
+            else if (NeedsAirdropNow)
+                StatusMessage = "Fly over Orange Smoke Camp & Press [G] to Drop Cargo!";
             else
-            {
-                StatusMessage = $"Fly through Checkpoint {CurrentCheckpointIndex + 1} / {TotalCheckpoints}";
-            }
+                StatusMessage = $"Cleared to Land at [{rwy}] — Stop to Unload!";
         }
     }
 }

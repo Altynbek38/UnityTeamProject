@@ -1,9 +1,8 @@
-// BushPilotGameMenu_Styled.cs - Unity 6 / Input System / uGUI
-// Replace your previous BushPilotGameMenu.cs with this file.
-// Put it in Assets/_Project/Scripts/UI (NOT in Editor).
-using System;
-using System.Collections.Generic;
+using BushPilot.Cargo;
+using BushPilot.Flight;
 using BushPilot.Input;
+using BushPilot.Missions;
+using BushPilot.Progression;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
@@ -13,522 +12,266 @@ using UnityEngine.UI;
 
 namespace BushPilot.UI
 {
+    /// <summary>
+    /// Minimalist Title Screen + Interactive Sectional Dispatch Map + Hangar Upgrades + Pause Menu.
+    /// Starts the game on a live 3D golden-hour orbit of the Cessna 172 with razor-sharp typography.
+    /// </summary>
     [DefaultExecutionOrder(-100)]
     public sealed class BushPilotGameMenu : MonoBehaviour
     {
-        private enum Screen { None, Pause, Main, Levels }
+        private enum Screen { None, Title, Dispatch, Hangar, Controls, Pause }
 
-        private static BushPilotGameMenu instance;
-        private Screen screen = Screen.None;
+        private static BushPilotGameMenu _instance;
+        private Screen _screen = Screen.None;
 
-        private FlightInputAdapter flightInput;
-        private Canvas canvas;
-        private GameObject modalRoot;
-        private GameObject pauseChip;
-        private Text sceneCaption;
-        private Text levelCounter;
-        private Text levelName;
-        private Button playSelectedButton;
-        private readonly List<int> missionBuildIndexes = new List<int>();
-        private int selectedLevel;
-        private int lastGameplayBuildIndex = -1;
-        private Font font;
-        private CursorLockMode previousCursorLock;
-        private bool previousCursorVisible;
+        private AircraftController _aircraft;
+        private FlightCameraController _camController;
+        private FlightInputAdapter _flightInput;
+        private PrototypeHUD _hud;
+        private CargoBay _cargoBay;
+        private FuelSystem _fuel;
+        private MissionManager _missionManager;
 
-        // Palette tuned to the existing HUD: light blue / steel blue / soft navy.
-        private static readonly Color Overlay = RGBA(8, 22, 38, 178);
-        private static readonly Color Card = RGBA(31, 54, 78, 246);
-        private static readonly Color CardDark = RGBA(22, 39, 58, 250);
-        private static readonly Color Accent = RGBA(142, 225, 255, 255);
-        private static readonly Color AccentSoft = RGBA(112, 200, 235, 255);
-        private static readonly Color AccentMute = RGBA(144, 183, 211, 255);
-        private static readonly Color PrimaryButton = RGBA(136, 220, 248, 255);
-        private static readonly Color PrimaryButtonHover = RGBA(169, 233, 255, 255);
-        private static readonly Color SecondaryButton = RGBA(44, 73, 103, 245);
-        private static readonly Color SecondaryButtonHover = RGBA(67, 103, 140, 255);
-        private static readonly Color Line = RGBA(141, 218, 255, 255);
-        private static readonly Color White = RGBA(242, 248, 255, 255);
-        private static readonly Color TextDark = RGBA(18, 38, 55, 255);
+        private GameObject _menuRoot;
+        private GameObject _pauseChip;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
         {
-            if (instance != null) return;
+            if (_instance != null) return;
             GameObject go = new GameObject("BushPilot_GameMenu_Persistent");
             DontDestroyOnLoad(go);
-            instance = go.AddComponent<BushPilotGameMenu>();
+            _instance = go.AddComponent<BushPilotGameMenu>();
         }
-
-        private static Color RGBA(byte r, byte g, byte b, byte a = 255) => new Color32(r, g, b, a);
 
         private void Awake()
         {
-            if (instance != null && instance != this)
-            {
-                Destroy(gameObject);
-                return;
-            }
-
-            instance = this;
+            if (_instance != null && _instance != this) { Destroy(gameObject); return; }
+            _instance = this;
             DontDestroyOnLoad(gameObject);
-            font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            BuildUi();
+
+            BuildBaseCanvas();
             SceneManager.sceneLoaded += OnSceneLoaded;
-            EnsureEventSystem();
-            RebindFlightInput();
-            RefreshMissions();
-            UpdateChip();
+            PilotProgression.OnProgressionChanged += RefreshIfOpen;
         }
+
+        private void Start() => BindSceneAndOpenTitle();
 
         private void OnDestroy()
         {
-            if (instance != this) return;
+            if (_instance != this) return;
             SceneManager.sceneLoaded -= OnSceneLoaded;
-            UnbindFlightInput();
+            PilotProgression.OnProgressionChanged -= RefreshIfOpen;
+            if (_flightInput != null) _flightInput.OnPauseTriggered -= TogglePause;
             Time.timeScale = 1f;
             AudioListener.pause = false;
-            instance = null;
+            _instance = null;
         }
 
-        private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        private void OnSceneLoaded(Scene scene, LoadSceneMode mode) => BindSceneAndOpenTitle();
+
+        private void BindSceneAndOpenTitle()
         {
-            CloseMenu(false);
-
-            if (scene.buildIndex >= 0 && scene.name.StartsWith("Mission", StringComparison.OrdinalIgnoreCase))
-                lastGameplayBuildIndex = scene.buildIndex;
-
-            RefreshMissions();
             EnsureEventSystem();
-            RebindFlightInput();
-            UpdateChip();
+            if (_flightInput != null) _flightInput.OnPauseTriggered -= TogglePause;
+
+            _aircraft = FindFirstObjectByType<AircraftController>();
+            _camController = FindFirstObjectByType<FlightCameraController>();
+            _hud = FindFirstObjectByType<PrototypeHUD>();
+            _missionManager = FindFirstObjectByType<MissionManager>();
+            if (_aircraft != null)
+            {
+                _cargoBay = _aircraft.GetComponent<CargoBay>();
+                _fuel = _aircraft.GetComponent<FuelSystem>();
+                _flightInput = _aircraft.Input;
+            }
+            if (_flightInput == null) _flightInput = FindFirstObjectByType<FlightInputAdapter>();
+            if (_flightInput != null) _flightInput.OnPauseTriggered += TogglePause;
+
+            Show(Screen.Title);
         }
 
         private void Update()
         {
-            if (flightInput == null && Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame)
+            if (_flightInput == null && Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame)
                 TogglePause();
         }
 
-        private void RebindFlightInput()
-        {
-            UnbindFlightInput();
-            flightInput = FindFirstObjectByType<FlightInputAdapter>();
-            if (flightInput != null) flightInput.OnPauseTriggered += TogglePause;
-        }
-
-        private void UnbindFlightInput()
-        {
-            if (flightInput != null) flightInput.OnPauseTriggered -= TogglePause;
-            flightInput = null;
-        }
-
-        private void EnsureEventSystem()
-        {
-            EventSystem es = FindFirstObjectByType<EventSystem>();
-            if (es == null)
-            {
-                GameObject eventGo = new GameObject("GameMenu_EventSystem", typeof(EventSystem));
-                es = eventGo.GetComponent<EventSystem>();
-            }
-
-            if (es.GetComponent<InputSystemUIInputModule>() == null)
-            {
-                StandaloneInputModule legacy = es.GetComponent<StandaloneInputModule>();
-                if (legacy != null)
-                {
-                    legacy.enabled = false;
-                    Destroy(legacy);
-                }
-                InputSystemUIInputModule uiInput = es.gameObject.AddComponent<InputSystemUIInputModule>();
-                uiInput.AssignDefaultActions();
-            }
-        }
+        public void OpenMainMenu() => Show(Screen.Title);
+        public void OpenDispatchMap() => Show(Screen.Dispatch);
 
         private void TogglePause()
         {
-            if (screen == Screen.None) Show(Screen.Pause);
-            else if (screen == Screen.Pause) CloseMenu();
-            else if (screen == Screen.Levels) Show(Screen.Main);
-            else if (screen == Screen.Main) CloseMenu();
+            if (_screen == Screen.None) Show(Screen.Pause);
+            else if (_screen == Screen.Pause) ResumeFlight();
+            else if (_screen != Screen.Title) Show(Screen.Title);
         }
 
-        private void Show(Screen requested)
+        private void Show(Screen target)
         {
-            if (screen == Screen.None)
-            {
-                previousCursorLock = Cursor.lockState;
-                previousCursorVisible = Cursor.visible;
-            }
+            _screen = target;
+            bool isPause = target == Screen.Pause;
+            bool isOrbit = !isPause && target != Screen.None;
 
-            screen = requested;
-            Time.timeScale = 0f;
-            AudioListener.pause = true;
+            Time.timeScale = isPause ? 0f : 1f;
+            AudioListener.pause = isPause;
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
+
+            if (_aircraft != null) _aircraft.IsControlsLocked = true;
+            if (_camController != null) _camController.IsMenuOrbitMode = isOrbit;
+            if (_hud != null) _hud.SetHudVisible(false);
+            if (_pauseChip != null) _pauseChip.SetActive(false);
+
             RenderScreen();
-            UpdateChip();
         }
 
-        private void CloseMenu(bool restoreCursor = true)
+        private void ResumeFlight()
         {
-            bool wasOpen = screen != Screen.None;
-            screen = Screen.None;
+            _screen = Screen.None;
             Time.timeScale = 1f;
             AudioListener.pause = false;
-            if (modalRoot != null) modalRoot.SetActive(false);
-            if (restoreCursor && wasOpen)
-            {
-                Cursor.lockState = previousCursorLock;
-                Cursor.visible = previousCursorVisible;
-            }
-            UpdateChip();
+            if (_menuRoot != null) _menuRoot.SetActive(false);
+            if (_pauseChip != null) _pauseChip.SetActive(true);
+            if (_aircraft != null) _aircraft.IsControlsLocked = false;
+            if (_camController != null) _camController.IsMenuOrbitMode = false;
+            if (_hud != null) _hud.SetHudVisible(true);
         }
 
-        private void RestartLevel()
+        private void LaunchContractToAirstrip(int destAirstripIndex)
         {
-            Scene scene = SceneManager.GetActiveScene();
-            if (scene.buildIndex < 0)
-            {
-                Debug.LogWarning("[BushPilot Menu] Add the current scene to Build Profiles before using Restart.");
-                return;
-            }
-            LoadLevel(scene.buildIndex);
+            _missionManager?.LaunchSelectedContract(destAirstripIndex);
+            ResumeFlight();
         }
 
-        private void LoadLevel(int buildIndex)
+        private void RefreshIfOpen()
         {
-            if (buildIndex < 0 || buildIndex >= SceneManager.sceneCountInBuildSettings)
-            {
-                Debug.LogWarning("[BushPilot Menu] Scene not in Build Profiles.");
-                return;
-            }
-
-            lastGameplayBuildIndex = buildIndex;
-            CloseMenu();
-            SceneManager.LoadScene(buildIndex);
+            if (_screen == Screen.Dispatch || _screen == Screen.Hangar) RenderScreen();
         }
 
-        private void StartOrContinue()
+        private void BuildBaseCanvas()
         {
-            if (lastGameplayBuildIndex >= 0)
+            Canvas canvas = HudElementFactory.CreateOverlayCanvas(transform, "GameMenu_Canvas", 1000);
+            _pauseChip = MenuUiFactory.CreateButton(
+                canvas.transform, "MENU [ESC]", new Vector2(1f, 1f),
+                new Vector2(-84f, -28f), new Vector2(132f, 34f), false, () => Show(Screen.Pause), 13).gameObject;
+            _pauseChip.SetActive(false);
+
+            _menuRoot = MenuUiFactory.CreatePanel("MenuRoot", canvas.transform, Color.clear);
+            MenuUiFactory.Stretch(_menuRoot.GetComponent<RectTransform>());
+            _menuRoot.SetActive(false);
+        }
+
+        private void RenderScreen()
+        {
+            _menuRoot.SetActive(true);
+            for (int i = _menuRoot.transform.childCount - 1; i >= 0; i--)
+                Destroy(_menuRoot.transform.GetChild(i).gameObject);
+
+            _menuRoot.GetComponent<Image>().color = _screen == Screen.Title ? Color.clear : MenuUiFactory.Scrim;
+
+            if (_screen == Screen.Title) RenderMinimalistTitle();
+            else if (_screen == Screen.Dispatch)
+                DispatchMapView.Render(_menuRoot.transform, _missionManager?.Network, _cargoBay, _fuel,
+                    LaunchContractToAirstrip, RenderScreen, () => Show(Screen.Title));
+            else if (_screen == Screen.Hangar) RenderHangar();
+            else if (_screen == Screen.Controls) RenderControls();
+            else RenderPause();
+        }
+
+        private void RenderMinimalistTitle()
+        {
+            // Clean Firewatch/MSFS style: floating HD Winged Logo + 4 crisp buttons, NO heavy dark box!
+            Vector2 leftMid = new Vector2(0f, 0.5f);
+            MenuUiFactory.CreateSpriteRect(_menuRoot.transform, "BushPilotLogo", MenuUiFactory.LoadMenuSprite("menu_logo_bushpilot"),
+                leftMid, new Vector2(300f, 195f), new Vector2(540f, 170f));
+
+            MenuUiFactory.CreateButton(_menuRoot.transform, "PLAY  •  DISPATCH MAP", leftMid, new Vector2(260f, 30f), new Vector2(360f, 56f), true, () => Show(Screen.Dispatch), 18);
+            MenuUiFactory.CreateButton(_menuRoot.transform, $"HANGAR UPGRADES  (${PilotProgression.BankBalance})", leftMid, new Vector2(260f, -40f), new Vector2(360f, 48f), false, () => Show(Screen.Hangar), 16);
+            MenuUiFactory.CreateButton(_menuRoot.transform, "FLIGHT CONTROLS", leftMid, new Vector2(260f, -100f), new Vector2(360f, 48f), false, () => Show(Screen.Controls), 16);
+            MenuUiFactory.CreateButton(_menuRoot.transform, "QUIT TO DESKTOP", leftMid, new Vector2(260f, -160f), new Vector2(360f, 46f), false, QuitGame, 15);
+        }
+
+        private void RenderHangar()
+        {
+            RectTransform card = CreateCenterModal(560f, 460f, $"HANGAR UPGRADES  •  BANK ${PilotProgression.BankBalance}");
+            HangarUpgradeType[] types = { HangarUpgradeType.TurboProp, HangarUpgradeType.CargoStraps, HangarUpgradeType.AuxFuelTank };
+            Vector2 top = new Vector2(0.5f, 1f);
+
+            for (int i = 0; i < types.Length; i++)
             {
-                LoadLevel(lastGameplayBuildIndex);
-                return;
+                HangarUpgradeType u = types[i];
+                bool owned = PilotProgression.IsOwned(u);
+                string tag = owned ? "<color=#55FF88>[INSTALLED]</color>" : $"<color=#FFCC44>BUY ${PilotProgression.GetCost(u)}</color>";
+                Color bg = owned ? new Color(0.09f, 0.28f, 0.16f, 0.95f) : MenuUiFactory.CardBg;
+                MenuUiFactory.CreateButton(card, $"{PilotProgression.GetTitle(u)}   {tag}", top,
+                    new Vector2(0f, -140f - i * 74f), new Vector2(480f, 58f), false, () => PilotProgression.TryPurchase(u), 15, TextAnchor.MiddleLeft, bg);
             }
-            if (missionBuildIndexes.Count > 0)
+            MenuUiFactory.CreateButton(card, "◀  BACK", top, new Vector2(0f, -395f), new Vector2(260f, 48f), true, () => Show(Screen.Title), 16);
+        }
+
+        private void RenderControls()
+        {
+            RectTransform card = CreateCenterModal(600f, 490f, "PILOT CONTROLS (KEYBOARD / LOGITECH 3D PRO)");
+            string body =
+                "• Pitch (Nose Down / Up):     W / S   or  Stick Y\n" +
+                "• Roll (Bank Left / Right):   A / D   or  Stick X\n" +
+                "• Yaw / Ground Steering:      Q / E   or  Stick Twist\n" +
+                "• Throttle (Eco = 65%):       R / F   or  Base Slider\n" +
+                "• Flaps (0° / 15° / 30°):     V       or  Button 2\n" +
+                "• Parachute Cargo Drop:       G       or  Button 4\n" +
+                "• Switch Camera (4 Views):    C       or  Button 3\n" +
+                "• Wheel Brakes:               SPACE   or  Trigger\n" +
+                "• Quick Reset / Menu:         T  /  ESC";
+
+            MenuUiFactory.CreateCrispText(card, "Body", body, 15, MenuUiFactory.Cream,
+                new Vector2(0.5f, 1f), new Vector2(0f, -245f), new Vector2(520f, 290f), FontStyle.Normal, TextAnchor.UpperLeft, false);
+            MenuUiFactory.CreateButton(card, "◀  BACK", new Vector2(0.5f, 1f), new Vector2(0f, -430f), new Vector2(260f, 48f), true, () => Show(Screen.Title), 16);
+        }
+
+        private void RenderPause()
+        {
+            RectTransform card = CreateCenterModal(440f, 380f, "FLIGHT PAUSED");
+            Vector2 top = new Vector2(0.5f, 1f);
+            MenuUiFactory.CreateButton(card, "RESUME FLIGHT", top, new Vector2(0f, -125f), new Vector2(360f, 50f), true, ResumeFlight, 16);
+            MenuUiFactory.CreateButton(card, "DISPATCH MAP / NEW LEG", top, new Vector2(0f, -188f), new Vector2(360f, 46f), false, () => Show(Screen.Dispatch), 15);
+            MenuUiFactory.CreateButton(card, "TITLE SCREEN", top, new Vector2(0f, -246f), new Vector2(360f, 46f), false, () => Show(Screen.Title), 15);
+            MenuUiFactory.CreateButton(card, "QUIT", top, new Vector2(0f, -304f), new Vector2(360f, 46f), false, QuitGame, 15);
+        }
+
+        private RectTransform CreateCenterModal(float w, float h, string title)
+        {
+            RectTransform rt = MenuUiFactory.CreatePanel("Modal", _menuRoot.transform, MenuUiFactory.GlassDark).GetComponent<RectTransform>();
+            rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(w, h);
+            Outline o = rt.gameObject.AddComponent<Outline>();
+            o.effectColor = new Color(0.95f, 0.68f, 0.20f, 0.5f);
+            o.effectDistance = new Vector2(2f, -2f);
+            MenuUiFactory.CreateCrispText(rt, "Title", title, 20, MenuUiFactory.Gold, new Vector2(0.5f, 1f), new Vector2(0f, -44f), new Vector2(w - 48f, 34f), FontStyle.Bold, TextAnchor.MiddleCenter);
+            return rt;
+        }
+
+        private static void EnsureEventSystem()
+        {
+            EventSystem es = FindFirstObjectByType<EventSystem>();
+            if (es == null) es = new GameObject("GameMenu_EventSystem", typeof(EventSystem)).GetComponent<EventSystem>();
+            if (es.GetComponent<InputSystemUIInputModule>() == null)
             {
-                LoadLevel(missionBuildIndexes[0]);
-                return;
+                StandaloneInputModule legacy = es.GetComponent<StandaloneInputModule>();
+                if (legacy != null) Destroy(legacy);
+                es.gameObject.AddComponent<InputSystemUIInputModule>().AssignDefaultActions();
             }
-            Debug.LogWarning("[BushPilot Menu] No Mission scenes found. Add Mission01_TrainingValley to Build Profiles.");
         }
 
         private void QuitGame()
         {
-            CloseMenu();
+            Time.timeScale = 1f;
+            AudioListener.pause = false;
 #if UNITY_EDITOR
             UnityEditor.EditorApplication.isPlaying = false;
 #else
             Application.Quit();
 #endif
-        }
-
-        private void RefreshMissions()
-        {
-            missionBuildIndexes.Clear();
-            for (int i = 0; i < SceneManager.sceneCountInBuildSettings; i++)
-            {
-                string path = SceneUtility.GetScenePathByBuildIndex(i);
-                string name = System.IO.Path.GetFileNameWithoutExtension(path);
-                if (name.StartsWith("Mission", StringComparison.OrdinalIgnoreCase))
-                    missionBuildIndexes.Add(i);
-            }
-            selectedLevel = Mathf.Clamp(selectedLevel, 0, Mathf.Max(0, missionBuildIndexes.Count - 1));
-        }
-
-        private void UpdateChip()
-        {
-            if (pauseChip != null) pauseChip.SetActive(screen == Screen.None);
-        }
-
-        private void BuildUi()
-        {
-            GameObject canvasGo = new GameObject("GameMenu_Canvas", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
-            canvasGo.transform.SetParent(transform, false);
-            canvas = canvasGo.GetComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 1000;
-
-            CanvasScaler scaler = canvasGo.GetComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920, 1080);
-            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
-            scaler.matchWidthOrHeight = 0.5f;
-
-            // Pause button positioned bottom-right above the existing HUD controls.
-            pauseChip = CreateHudButton(canvasGo.transform, "PauseChip", "ПАУЗА", new Vector2(1f, 0f), new Vector2(1f, 0f), new Vector2(-38f, 88f), new Vector2(170f, 48f), true, () => Show(Screen.Pause)).gameObject;
-
-            modalRoot = CreatePanel("FullScreenOverlay", canvasGo.transform, Overlay);
-            Stretch(modalRoot.GetComponent<RectTransform>());
-            modalRoot.SetActive(false);
-        }
-
-        private void RenderScreen()
-        {
-            modalRoot.SetActive(true);
-            for (int i = modalRoot.transform.childCount - 1; i >= 0; i--)
-                Destroy(modalRoot.transform.GetChild(i).gameObject);
-
-            GameObject cardShadow = CreatePanel("MenuShadow", modalRoot.transform, RGBA(10, 17, 27, 120));
-            RectTransform shadowRt = cardShadow.GetComponent<RectTransform>();
-            shadowRt.anchorMin = shadowRt.anchorMax = new Vector2(0.5f, 0.5f);
-            shadowRt.pivot = new Vector2(0.5f, 0.5f);
-            shadowRt.anchoredPosition = new Vector2(0, -8);
-            shadowRt.sizeDelta = screen == Screen.Levels ? new Vector2(650, 610) : new Vector2(650, 560);
-
-            GameObject card = CreatePanel("MenuCard", modalRoot.transform, Card);
-            RectTransform rt = card.GetComponent<RectTransform>();
-            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = Vector2.zero;
-            rt.sizeDelta = screen == Screen.Levels ? new Vector2(650, 610) : new Vector2(650, 560);
-
-            AddBorder(card.transform, rt.sizeDelta, Line);
-
-            GameObject header = CreatePanel("HeaderStrip", card.transform, CardDark);
-            RectTransform headerRt = header.GetComponent<RectTransform>();
-            headerRt.anchorMin = new Vector2(0f, 1f);
-            headerRt.anchorMax = new Vector2(1f, 1f);
-            headerRt.pivot = new Vector2(0.5f, 1f);
-            headerRt.anchoredPosition = Vector2.zero;
-            headerRt.sizeDelta = new Vector2(0, 74);
-
-            CreateLabel(header.transform, "Brand", "BUSH PILOT", 23, Accent, new Vector2(0.5f, 0.5f), new Vector2(0, 0), new Vector2(250, 30), TextAnchor.MiddleCenter, FontStyle.Bold);
-            sceneCaption = CreateLabel(card.transform, "SceneCaption", HumanizeSceneName(SceneManager.GetActiveScene().name), 17, AccentMute, new Vector2(0.5f, 1f), new Vector2(0, -99), new Vector2(520, 28), TextAnchor.MiddleCenter, FontStyle.Normal);
-
-            string title = screen == Screen.Pause ? "Пауза" : screen == Screen.Main ? "Главное меню" : "Выбор уровня";
-            string subtitle = screen == Screen.Pause ? "Полёт приостановлен" : screen == Screen.Main ? "Управление полётами и миссиями" : "Выбери доступную миссию";
-
-            CreateLabel(card.transform, "Title", title, 42, White, new Vector2(0.5f, 1f), new Vector2(0, -152), new Vector2(560, 56), TextAnchor.MiddleCenter, FontStyle.Bold);
-            CreateLabel(card.transform, "SubTitle", subtitle, 20, AccentMute, new Vector2(0.5f, 1f), new Vector2(0, -196), new Vector2(540, 30), TextAnchor.MiddleCenter, FontStyle.Normal);
-
-            Button closeX = CreateHudButton(card.transform, "CloseX", "×", new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-20, -18), new Vector2(44, 36), false, () => CloseMenu());
-            Text closeLabel = closeX.GetComponentInChildren<Text>();
-            if (closeLabel != null) closeLabel.fontSize = 24;
-
-            if (screen == Screen.Pause)
-            {
-                CreateMenuButton(card.transform, "Продолжить", new Vector2(0, -280), true, () => CloseMenu());
-                CreateMenuButton(card.transform, "Начать заново", new Vector2(0, -350), false, RestartLevel);
-                CreateMenuButton(card.transform, "Главное меню", new Vector2(0, -420), false, () => Show(Screen.Main));
-                CreateMenuButton(card.transform, "Выход из игры", new Vector2(0, -490), false, QuitGame);
-            }
-            else if (screen == Screen.Main)
-            {
-                CreateMenuButton(card.transform, "Играть", new Vector2(0, -280), true, StartOrContinue);
-                CreateMenuButton(card.transform, "Выбор уровней", new Vector2(0, -350), false, () => { RefreshMissions(); Show(Screen.Levels); });
-                CreateMenuButton(card.transform, "Вернуться в игру", new Vector2(0, -420), false, () => CloseMenu());
-                CreateMenuButton(card.transform, "Выход из игры", new Vector2(0, -490), false, QuitGame);
-            }
-            else
-            {
-                levelName = CreateLabel(card.transform, "LevelName", "", 28, White, new Vector2(0.5f, 1f), new Vector2(0, -285), new Vector2(520, 70), TextAnchor.MiddleCenter, FontStyle.Bold);
-                levelCounter = CreateLabel(card.transform, "LevelCounter", "", 18, AccentMute, new Vector2(0.5f, 1f), new Vector2(0, -335), new Vector2(350, 24), TextAnchor.MiddleCenter, FontStyle.Normal);
-
-                CreateLevelArrow(card.transform, "Prev", "‹", new Vector2(-135, -400), () => ChangeLevel(-1));
-                CreateLevelArrow(card.transform, "Next", "›", new Vector2(135, -400), () => ChangeLevel(1));
-                playSelectedButton = CreateMenuButton(card.transform, "Начать миссию", new Vector2(0, -475), true, () =>
-                {
-                    if (missionBuildIndexes.Count > 0)
-                        LoadLevel(missionBuildIndexes[selectedLevel]);
-                });
-                CreateMenuButton(card.transform, "Назад", new Vector2(0, -545), false, () => Show(Screen.Main), new Vector2(250, 52));
-                RefreshLevelPicker();
-            }
-        }
-
-        private void ChangeLevel(int delta)
-        {
-            if (missionBuildIndexes.Count == 0) return;
-            selectedLevel = (selectedLevel + delta + missionBuildIndexes.Count) % missionBuildIndexes.Count;
-            RefreshLevelPicker();
-        }
-
-        private void RefreshLevelPicker()
-        {
-            if (levelName == null || levelCounter == null) return;
-
-            if (missionBuildIndexes.Count == 0)
-            {
-                levelName.text = "Сцены миссий ещё не добавлены";
-                levelCounter.text = "Добавь Mission01_TrainingValley в Build Profiles";
-                if (playSelectedButton != null) playSelectedButton.interactable = false;
-                return;
-            }
-
-            int build = missionBuildIndexes[selectedLevel];
-            string path = SceneUtility.GetScenePathByBuildIndex(build);
-            string rawName = System.IO.Path.GetFileNameWithoutExtension(path).Replace('_', ' ');
-            levelName.text = rawName;
-            levelCounter.text = $"Миссия {selectedLevel + 1} / {missionBuildIndexes.Count}";
-            if (playSelectedButton != null) playSelectedButton.interactable = true;
-        }
-
-        private string HumanizeSceneName(string raw)
-        {
-            if (string.IsNullOrWhiteSpace(raw)) return "TRAINING FLIGHT • MOUNTAIN VALLEY";
-
-            string name = raw.Replace('_', ' ').Trim();
-            if (name.StartsWith("Mission01", StringComparison.OrdinalIgnoreCase))
-                return "TRAINING FLIGHT • MOUNTAIN VALLEY";
-            if (name.StartsWith("Mission02", StringComparison.OrdinalIgnoreCase))
-                return "MISSION 02 • NEXT ROUTE";
-            return name.ToUpperInvariant();
-        }
-
-        private GameObject CreatePanel(string name, Transform parent, Color color)
-        {
-            GameObject go = new GameObject(name, typeof(RectTransform), typeof(Image));
-            go.transform.SetParent(parent, false);
-            Image img = go.GetComponent<Image>();
-            img.color = color;
-            return go;
-        }
-
-        private void AddBorder(Transform parent, Vector2 size, Color color)
-        {
-            float thickness = 2f;
-            CreateEdge(parent, "Top", new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0, 0), new Vector2(size.x, thickness), color);
-            CreateEdge(parent, "Bottom", new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0, 0), new Vector2(size.x, thickness), color);
-            CreateEdge(parent, "Left", new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0, 0), new Vector2(thickness, size.y), color);
-            CreateEdge(parent, "Right", new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0, 0), new Vector2(thickness, size.y), color);
-        }
-
-        private void CreateEdge(Transform parent, string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pos, Vector2 size, Color color)
-        {
-            GameObject go = CreatePanel(name, parent, color);
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.anchorMin = anchorMin;
-            rt.anchorMax = anchorMax;
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = size;
-        }
-
-        private Button CreateMenuButton(Transform parent, string text, Vector2 anchoredPos, bool primary, Action callback, Vector2? sizeOverride = null)
-        {
-            Vector2 size = sizeOverride ?? new Vector2(430, 54);
-            GameObject buttonObj = CreatePanel("Button_" + text, parent, primary ? PrimaryButton : SecondaryButton);
-            RectTransform rt = buttonObj.GetComponent<RectTransform>();
-            rt.anchorMin = new Vector2(0.5f, 1f);
-            rt.anchorMax = new Vector2(0.5f, 1f);
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = anchoredPos;
-            rt.sizeDelta = size;
-
-            if (!primary)
-                AddBorder(buttonObj.transform, size, Line);
-
-            Button button = buttonObj.AddComponent<Button>();
-            ColorBlock colors = button.colors;
-            colors.normalColor = Color.white;
-            colors.highlightedColor = primary ? PrimaryButtonHover : SecondaryButtonHover;
-            colors.pressedColor = primary ? AccentSoft : RGBA(76, 114, 150, 255);
-            colors.selectedColor = colors.highlightedColor;
-            colors.disabledColor = RGBA(88, 104, 117, 255);
-            button.colors = colors;
-            button.targetGraphic = buttonObj.GetComponent<Image>();
-            button.onClick.AddListener(() => callback());
-
-            CreateLabel(buttonObj.transform, "Label", text, 22, primary ? TextDark : White, new Vector2(0.5f, 0.5f), Vector2.zero, size, TextAnchor.MiddleCenter, FontStyle.Bold);
-            return button;
-        }
-
-        private Button CreateLevelArrow(Transform parent, string name, string arrow, Vector2 anchoredPos, Action callback)
-        {
-            GameObject buttonObj = CreatePanel(name, parent, SecondaryButton);
-            RectTransform rt = buttonObj.GetComponent<RectTransform>();
-            rt.anchorMin = new Vector2(0.5f, 1f);
-            rt.anchorMax = new Vector2(0.5f, 1f);
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = anchoredPos;
-            rt.sizeDelta = new Vector2(90, 52);
-            AddBorder(buttonObj.transform, new Vector2(90, 52), Line);
-
-            Button button = buttonObj.AddComponent<Button>();
-            ColorBlock colors = button.colors;
-            colors.normalColor = Color.white;
-            colors.highlightedColor = SecondaryButtonHover;
-            colors.pressedColor = RGBA(76, 114, 150, 255);
-            colors.selectedColor = SecondaryButtonHover;
-            colors.disabledColor = RGBA(88, 104, 117, 255);
-            button.colors = colors;
-            button.targetGraphic = buttonObj.GetComponent<Image>();
-            button.onClick.AddListener(() => callback());
-
-            CreateLabel(buttonObj.transform, "Arrow", arrow, 28, White, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(90, 52), TextAnchor.MiddleCenter, FontStyle.Bold);
-            return button;
-        }
-
-        private Button CreateHudButton(Transform parent, string name, string text, Vector2 anchorMin, Vector2 anchorMax, Vector2 anchoredPos, Vector2 size, bool primary, Action callback)
-        {
-            GameObject buttonObj = CreatePanel(name, parent, primary ? RGBA(120, 210, 240, 230) : RGBA(42, 63, 87, 228));
-            RectTransform rt = buttonObj.GetComponent<RectTransform>();
-            rt.anchorMin = anchorMin;
-            rt.anchorMax = anchorMax;
-            rt.pivot = anchorMin == anchorMax ? new Vector2(anchorMin.x, anchorMin.y) : new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = anchoredPos;
-            rt.sizeDelta = size;
-
-            AddBorder(buttonObj.transform, size, primary ? RGBA(226, 247, 255, 255) : Line);
-
-            Button button = buttonObj.AddComponent<Button>();
-            ColorBlock colors = button.colors;
-            colors.normalColor = Color.white;
-            colors.highlightedColor = primary ? PrimaryButtonHover : SecondaryButtonHover;
-            colors.pressedColor = primary ? AccentSoft : RGBA(76, 114, 150, 255);
-            colors.selectedColor = colors.highlightedColor;
-            colors.disabledColor = RGBA(88, 104, 117, 255);
-            button.colors = colors;
-            button.targetGraphic = buttonObj.GetComponent<Image>();
-            button.onClick.AddListener(() => callback());
-
-            CreateLabel(buttonObj.transform, "Text", text, 20, primary ? TextDark : White, new Vector2(0.5f, 0.5f), Vector2.zero, size, TextAnchor.MiddleCenter, FontStyle.Bold);
-            return button;
-        }
-
-        private Text CreateLabel(Transform parent, string name, string content, int size, Color color, Vector2 anchor, Vector2 anchoredPos, Vector2 dims, TextAnchor alignment, FontStyle style)
-        {
-            GameObject go = new GameObject(name, typeof(RectTransform), typeof(Text));
-            go.transform.SetParent(parent, false);
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.anchorMin = anchor;
-            rt.anchorMax = anchor;
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = anchoredPos;
-            rt.sizeDelta = dims;
-
-            Text txt = go.GetComponent<Text>();
-            txt.font = font;
-            txt.text = content;
-            txt.fontSize = size;
-            txt.color = color;
-            txt.alignment = alignment;
-            txt.fontStyle = style;
-            txt.raycastTarget = false;
-            txt.resizeTextForBestFit = true;
-            txt.resizeTextMinSize = Mathf.Max(13, size - 6);
-            txt.resizeTextMaxSize = size;
-            return txt;
-        }
-
-        private static void Stretch(RectTransform rect)
-        {
-            rect.anchorMin = Vector2.zero;
-            rect.anchorMax = Vector2.one;
-            rect.offsetMin = Vector2.zero;
-            rect.offsetMax = Vector2.zero;
         }
     }
 }

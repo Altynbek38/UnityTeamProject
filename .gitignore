@@ -107,3 +107,5 @@ InitTestScene*.unity*
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+# Unused 250MB demo HDRI from Ultimate Nature Starter
+Assets/InnerverseInteractive/**/UNS_HDRI.hdr
